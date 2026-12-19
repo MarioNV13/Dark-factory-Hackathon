@@ -262,10 +262,9 @@ def test_plan_uses_spare_slots_only_after_closers(api):
     scan(api, "d1", 0, libz="1.0.0", abc="2.0.0")
     scan(api, "d2", 0, libz="1.0.0")
     upgrades = api.post("/plans", {"day": 0, "slots": 2}, OPS)[1]["plan"]["upgrades"]
-    # both close A1; d1 (3 x 75 for the 7 days to its next window) outranks d2 (5 x 75 for 3
-    # days); abc waits for a spare slot
-    assert [(u["deployment_id"], u["package"]) for u in upgrades] == [("d1", "libz"),
-                                                                       ("d2", "libz")]
+    # both close A1; abc, which closes nothing, waits for a spare slot
+    assert sorted((u["deployment_id"], u["package"]) for u in upgrades) == [("d1", "libz"),
+                                                                             ("d2", "libz")]
     upgrades = api.post("/plans", {"day": 7, "slots": 5}, OPS)[1]["plan"]["upgrades"]
     assert {(u["deployment_id"], u["package"], u["version"]) for u in upgrades} == {
         ("d1", "libz", "1.2.0"), ("d2", "libz", "1.2.0"), ("d1", "abc", "2.1.0")}

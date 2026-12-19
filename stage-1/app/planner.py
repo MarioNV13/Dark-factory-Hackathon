@@ -3,12 +3,16 @@
 Two policies:
 
 * `starting` — the spec's §14 starting policy, verbatim, kept for comparison.
-* `optimized` — the default. Tier 1 holds every upgrade that would close an open exposure
-  (so rule 4 holds whenever slots are left over). For each windowed (deployment, package) it
-  picks the released version with the largest expected loss saved until the deployment's next
-  window, preferring the newest such version, and ranks those upgrades by that saving.
-  Tier 2 spends any remaining slots moving stale packages on windowed deployments to the
-  newest released version no published advisory covers.
+* `optimized` — the default. For every (deployment, package) it picks the released version
+  newer than the running one with the largest value: the expected loss (§11, with the
+  advisory's likelihood as the chance of exploitation and the 5x overdue factor) of the
+  exposures it closes over the next `HORIZON` days, plus a small credit for moving to a
+  version past advisories rarely cover and for freshness, minus the expected loss of any
+  exposure it would open; ties go to the newest version. Upgrades that close nothing are only
+  considered when they open nothing. Upgrades are then spread, best first, over the coming
+  week's windows and expected slots (`_capacities`); the plan is what lands on its own day.
+  An upgrade possible only today may push one that can wait to a later window. Any slot left
+  over goes to the remaining upgrades that close an exposure, so rule 4 always holds.
 
 Both choose only among upgrades rule 3 allows; neither changes what a deployment runs.
 """
@@ -105,78 +109,127 @@ def _expected(criticality: int, advisory: dict, due: int, day: int, horizon: int
     return total
 
 
-def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals
+HORIZON = 7            # days of expected loss that rank an upgrade
+LOOKAHEAD = 7          # days over which upgrades are spread across windows and slots
+PREVENTION = 10.0      # weight of the expected future exposures an upgrade avoids
+FRESHNESS = 0.01       # credit per release skipped, so spare slots keep packages current
+
+
+def _advisory_rate(state, package: str, day: int) -> float:
+    """Advisories per day seen so far on `package`, smoothed."""
+    return (len(state.adv_by_pkg.get(package, ())) + 0.5) / (day + 7.0)
+
+
+def _covered_share(state, package: str, version: str) -> float:
+    """The share of `package`'s advisories whose ranges contain `version`: how likely a
+    future advisory of the package is to cover it."""
+    total = len(state.adv_by_pkg.get(package, ()))
+    if not total:
+        return 0.0
+    return len(state.cover(package, version)) / total
+
+
+def _capacities(state, day: int, slots: int) -> list[int]:
+    """Slots expected on `day .. day + LOOKAHEAD - 1`: today's, then the most recent plan's
+    on the same day of the week, else today's."""
+    recent: dict[int, int] = {}
+    for past in sorted(state.plans):
+        recent[past % 7] = state.plans[past]["slots"]
+    return [slots] + [recent.get((day + k) % 7, slots) for k in range(1, LOOKAHEAD)]
+
+
+def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     """The default policy; see the module docstring."""
     factor_cache: dict[tuple, list[float]] = {}
+    mean_severity = (sum(a["severity"] for a in state.advisories.values()) /
+                     len(state.advisories)) if state.advisories else 50.0
 
-    def factors(advisory_id: str, horizon: int) -> list[float]:
-        key = (advisory_id, horizon)
-        if key not in factor_cache:
-            factor_cache[key] = _exploit_factor(state.advisories[advisory_id], day, horizon)
-        return factor_cache[key]
+    def factors(advisory_id: str) -> list[float]:
+        if advisory_id not in factor_cache:
+            factor_cache[advisory_id] = _exploit_factor(state.advisories[advisory_id], day,
+                                                        HORIZON)
+        return factor_cache[advisory_id]
 
-    closing = []
-    for deployment_id, held in state.exposures.items():
-        if not held:
+    # every worthwhile upgrade of every deployment, with the days it could be made
+    items = []
+    for deployment_id, deployment in state.deployments.items():
+        if not deployment["packages"]:
             continue
-        deployment = state.deployments[deployment_id]
-        if not in_window(deployment, day):
+        days = [k for k in range(LOOKAHEAD) if (day + k) % 7 in deployment["windows"]]
+        if not days:
             continue
-        horizon, criticality = gap(deployment, day), deployment["criticality"]
+        today = days[0] == 0
+        criticality = deployment["criticality"]
+        held = state.exposures.get(deployment_id, {})
         by_package: dict[str, dict[str, dict]] = {}
         for advisory_id, exposure in held.items():
             by_package.setdefault(exposure["package"], {})[advisory_id] = exposure
-        for package, opened in by_package.items():
-            running = deployment["packages"][package]
-            saved = {a: _expected(criticality, state.advisories[a], e["fix_by"], day, horizon,
-                                  factors(a, horizon)) for a, e in opened.items()}
+        for package, running in deployment["packages"].items():
+            opened = by_package.get(package, {})
+            if not today and not opened:
+                continue
+            saved = {a: _expected(criticality, state.advisories[a], e["fix_by"], day, HORIZON,
+                                  factors(a)) for a, e in opened.items()}
+            prevent = PREVENTION * criticality * mean_severity * \
+                _advisory_rate(state, package, day)
+            here = _covered_share(state, package, running)
             best = None
-            for key, version in state.newer(package, running):
+            for skipped, (key, version) in enumerate(state.newer(package, running), 1):
                 covered = state.cover(package, version)
                 closed = [a for a in opened if a not in covered]
-                if not closed:
-                    continue
+                fresh = [a for a in covered if a not in opened]
+                if not closed and (opened or fresh):
+                    continue      # an upgrade that closes nothing must not open anything
                 gain = sum(saved[a] for a in closed)
-                for advisory_id in covered:
-                    if advisory_id not in opened:
-                        advisory = state.advisories[advisory_id]
-                        due = day + next(d for floor, d in BANDS if advisory["severity"] >= floor)
-                        gain -= _expected(criticality, advisory, due, day, horizon,
-                                          factors(advisory_id, horizon))
-                if best is None or (gain, key) > (best[0], best[1]):
-                    best = (gain, key, version)
-            if best is not None:
-                closing.append((-best[0], deployment_id, package, best[2]))
-    closing.sort()
-    upgrades = [{"deployment_id": d, "package": p, "version": v}
-                for _, d, p, v in closing[:slots]]
-    if len(upgrades) < slots:
-        upgrades += _fresher(state, day, slots - len(upgrades),
-                             {(u["deployment_id"], u["package"]) for u in upgrades})
-    return upgrades
+                gain += prevent * (here - _covered_share(state, package, version))
+                gain += FRESHNESS * criticality * skipped
+                for advisory_id in fresh:
+                    advisory = state.advisories[advisory_id]
+                    due = day + next(d for floor, d in BANDS if advisory["severity"] >= floor)
+                    gain -= _expected(criticality, advisory, due, day, HORIZON,
+                                      factors(advisory_id))
+                closes = bool(closed)
+                if best is None or (closes, gain, key) > (best[0], best[1], best[2]):
+                    best = (closes, gain, key, version)
+            if best is not None and (best[0] or best[1] > 0):
+                items.append((-best[1], deployment_id, package, best[3], days))
+    items.sort(key=lambda row: row[:3])
 
-
-def _fresher(state, day: int, room: int, taken: set) -> list[dict]:
-    """Up to `room` upgrades of stale packages on windowed deployments to the newest release
-    that no published advisory covers, most valuable first."""
-    listed = []
-    for deployment_id, deployment in state.deployments.items():
-        if not in_window(deployment, day):
+    # spread them over the coming days, best first, each on its earliest day with a free
+    # slot; an upgrade possible only today may push one that can wait to a later window
+    capacity = _capacities(state, day, slots)
+    assigned_today: list[tuple] = []
+    for row in items:
+        value, days = -row[0], row[4]
+        free = next((k for k in days if capacity[k] > 0), None)
+        if free is not None:
+            capacity[free] -= 1
+            if free == 0:
+                assigned_today.append(row)
             continue
-        horizon, criticality = gap(deployment, day), deployment["criticality"]
-        for package, running in deployment["packages"].items():
-            if (deployment_id, package) in taken:
-                continue
-            newer = state.newer(package, running)
-            target, stale = None, 0
-            for index in range(len(newer) - 1, -1, -1):
-                if not state.cover(package, newer[index][1]):
-                    target, stale = newer[index][1], index + 1
-                    break
-            if target is None:
-                continue
-            exposure_rate = 1 + len(state.adv_by_pkg.get(package, ()))
-            score = criticality * horizon * stale * exposure_rate
-            listed.append((-score, deployment_id, package, target))
-    listed.sort()
-    return [{"deployment_id": d, "package": p, "version": v} for _, d, p, v in listed[:room]]
+        if days[0] != 0 or not assigned_today:
+            continue
+        bump, cost = None, value
+        for index, other in enumerate(assigned_today):
+            later = next((k for k in other[4][1:] if capacity[k] > 0), None)
+            if later is not None:
+                delay = -other[0] * later / HORIZON
+                if delay < cost:
+                    bump, cost = (index, later), delay
+        if bump is not None:
+            index, later = bump
+            capacity[later] -= 1
+            assigned_today[index] = row
+    assigned_today.sort(key=lambda row: row[:3])
+    upgrades = [{"deployment_id": d, "package": p, "version": v}
+                for _, d, p, v, _ in assigned_today]
+    if len(upgrades) < slots:
+        # rule 4: never leave a slot unused while an upgrade could close an exposure
+        taken = {(u["deployment_id"], u["package"]) for u in upgrades}
+        for _, d, p, v, days in items:
+            if len(upgrades) >= slots:
+                break
+            if days[0] == 0 and (d, p) not in taken:
+                taken.add((d, p))
+                upgrades.append({"deployment_id": d, "package": p, "version": v})
+    return upgrades
