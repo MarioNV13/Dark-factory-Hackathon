@@ -95,7 +95,12 @@ def test_R30_R31_R32_R33_package_identity_defaults_fields_and_order(client, post
 @pytest.mark.parametrize("bad", [None, "", "pip", 1, [], {}])
 def test_R31_R34_invalid_ecosystem_is_422(client, post, bad):
     api = stage2_reset(client)
-    require(rel(post, api["feed"], bad, "libz", "1.0.0"), 422, "validation_failed")
+    if bad is None:
+        require(post(api["feed"], "/releases", {
+            "ecosystem": None, "package": "libz", "version": "1.0.0", "day": 0
+        }), 422, "validation_failed")
+    else:
+        require(rel(post, api["feed"], bad, "libz", "1.0.0"), 422, "validation_failed")
     require(api["ops"].get(f"/exposures?ecosystem={bad}"), 422, "validation_failed")
 
 
@@ -154,7 +159,7 @@ def test_R35_R38_wren_numeric_order_build_equivalence_and_validation(client, pos
     assert api["ops"].get("/exposures").json()["exposures"] == []
     # Build metadata is ignored for released-version lookup, but the scan spelling is kept.
     require(scan_ecos(post, api["scanner"], "d2", [
-        ("wren", "libq", "1.0.0+new-build")]), 200)
+        ("wren", "libq", "1.0.0+new-build")], day=1), 200)
     assert api["ops"].get("/deployments/d2").json()["deployment"]["packages"][0]["version"] == "1.0.0+new-build"
 
 

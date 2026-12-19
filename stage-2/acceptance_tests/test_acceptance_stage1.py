@@ -20,9 +20,11 @@ _NO_JSON = object()
 
 
 class Response:
-    def __init__(self, status_code, body):
+    def __init__(self, status_code, body, headers=None):
         self.status_code = status_code
         self._body = body
+        self.content = body
+        self.headers = dict(headers or {})
         self.text = body.decode("utf-8", errors="replace")
 
     def json(self):
@@ -46,9 +48,9 @@ class ApiClient:
                                          method=method)
         try:
             with urllib.request.urlopen(request, timeout=1.0) as response:
-                return Response(response.status, response.read())
+                return Response(response.status, response.read(), response.headers)
         except urllib.error.HTTPError as error:
-            return Response(error.code, error.read())
+            return Response(error.code, error.read(), error.headers)
 
     def get(self, path):
         return self._request("GET", path)
