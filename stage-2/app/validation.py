@@ -1,8 +1,11 @@
-"""Strict request validation (spec §3, §4).
+"""Strict request validation (spec §3, §4) and the four version ecosystems (stage 2).
 
 Every helper raises `Invalid` with a human-readable message; the HTTP layer turns it into
 `422 validation_failed`. Booleans and floats are never accepted where an integer is expected,
 and objects may carry only the fields named for them.
+
+A version is kept as the text a request wrote; `vkey(ecosystem, text)` gives the key it sorts
+by. Two texts are the same version exactly when their keys are equal.
 """
 from __future__ import annotations
 
@@ -10,7 +13,22 @@ import functools
 import json
 import re
 
-VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+SHARED = frozenset(("wren", "heron", "crane"))     # upgrades to one version share a slot
+LONGEST = 64                                       # characters of a version
+
+_N = r"(?:0|[1-9][0-9]{0,8})"                      # a number
+_PLAIN = re.compile(rf"({_N})\.({_N})\.({_N})")
+_IDENT = r"[0-9A-Za-z-]+"
+_WREN = re.compile(rf"({_N})\.({_N})\.({_N})(?:-({_IDENT}(?:\.{_IDENT})*))?"
+                   rf"(?:\+{_IDENT}(?:\.{_IDENT})*)?")
+_HERON = re.compile(rf"(?:({_N})!)?({_N}(?:\.{_N}){{0,4}})(?:(a|b|rc)({_N})|\.(post|dev)({_N}))?")
+_CRANE = re.compile(rf"(?:({_N}):)?([0-9][0-9A-Za-z.+~]*)(?:-([0-9A-Za-z.+~]+))?")
+_NUMBER = re.compile(_N)
+_RUNS = re.compile(r"([^0-9]*)([0-9]*)")
+_HERON_RANK = {"dev": 0, "a": 1, "b": 2, "rc": 3, None: 4, "post": 5}
+_CRANE_END = ((0,), 0)                             # an absent run pair: empty text, number 0
+
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
@@ -18,6 +36,8 @@ ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 class Invalid(Exception):
     """A request that is malformed, incomplete, mistyped or out of range."""
 
+
+# ---- JSON and generic fields --------------------------------------------------------------
 
 def parse_json(raw: bytes):
     """Decode a request body. Rejects invalid UTF-8, NaN/Infinity and duplicate fields."""
@@ -66,33 +86,111 @@ def integer(value, low: int, high: int | None, what: str) -> int:
     return value
 
 
-def day(value) -> int:
+def day(value, what: str = "day") -> int:
     """A day: an integer 0 or more (spec §3)."""
-    return integer(value, 0, None, "day")
+    return integer(value, 0, None, what)
 
 
-@functools.lru_cache(maxsize=65536)
-def _version_key(text: str) -> tuple[int, int, int] | None:
-    found = VERSION_RE.fullmatch(text)
-    if not found:
-        return None
-    return tuple(int(part) for part in found.groups())
-
-
-def version(value, what: str = "version") -> str:
-    """A version string `MAJOR.MINOR.PATCH` (spec §3)."""
-    if not isinstance(value, str) or _version_key(value) is None:
-        raise Invalid(f"{what} must be a version MAJOR.MINOR.PATCH")
+def ecosystem(body: dict, where: str = "body") -> str:
+    """The optional `ecosystem` of a release, advisory, scan entry or yank; `plain` if absent."""
+    if "ecosystem" not in body:
+        return "plain"
+    value = body["ecosystem"]
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        raise Invalid(f"{where}'s ecosystem must be one of {', '.join(ECOSYSTEMS)}")
     return value
 
 
-def vkey(text: str) -> tuple[int, int, int]:
-    """The comparable form of a valid version string."""
-    found = _version_key(text)
+# ---- versions -----------------------------------------------------------------------------
+
+def _plain_key(text: str):
+    found = _PLAIN.fullmatch(text)
+    return None if not found else tuple(int(part) for part in found.groups())
+
+
+def _wren_key(text: str):
+    found = _WREN.fullmatch(text)
+    if not found:
+        return None
+    core = tuple(int(part) for part in found.groups()[:3])
+    if found[4] is None:
+        return core, 1, ()
+    identifiers = []
+    for identifier in found[4].split("."):
+        if identifier.isdigit():
+            if not _NUMBER.fullmatch(identifier):
+                return None
+            identifiers.append((1, int(identifier)))
+        else:
+            identifiers.append((0, identifier))
+    return core, 0, tuple(identifiers)
+
+
+def _heron_key(text: str):
+    found = _HERON.fullmatch(text)
+    if not found:
+        return None
+    epoch, release, pre, pre_number, other, other_number = found.groups()
+    numbers = [int(n) for n in release.split(".")]
+    while numbers and numbers[-1] == 0:
+        numbers.pop()
+    kind, number = (pre, pre_number) if pre else (other, other_number)
+    return int(epoch or 0), tuple(numbers), _HERON_RANK[kind], int(number or 0)
+
+
+def _crane_weight(char: str) -> int:
+    """`~` < end of a run < letters < `.` < `+`."""
+    if char == "~":
+        return -1
+    if char == ".":
+        return 300
+    if char == "+":
+        return 301
+    return ord(char)
+
+
+def _crane_part(text: str) -> tuple:
+    runs = []
+    for letters, digits in _RUNS.findall(text):
+        if letters or digits:
+            runs.append(((*map(_crane_weight, letters), 0), int(digits or 0)))
+    return (*runs, _CRANE_END)
+
+
+def _crane_key(text: str):
+    found = _CRANE.fullmatch(text)
+    if not found or re.search(r"[0-9]{10}", text):
+        return None
+    epoch, upstream, revision = found.groups()
+    return int(epoch or 0), _crane_part(upstream), _crane_part(revision or "0")
+
+
+_KEYS = {"plain": _plain_key, "wren": _wren_key, "heron": _heron_key, "crane": _crane_key}
+
+
+@functools.lru_cache(maxsize=200000)
+def _key(eco: str, text: str):
+    if len(text) > LONGEST or not text.isascii():
+        return None
+    return _KEYS[eco](text)
+
+
+def version(eco: str, value, what: str = "version") -> str:
+    """A version string of ecosystem `eco` (stage 2, Versions)."""
+    if not isinstance(value, str) or _key(eco, value) is None:
+        raise Invalid(f"{what} must be a {eco} version of at most {LONGEST} characters")
+    return value
+
+
+def vkey(eco: str, text: str):
+    """The comparable key of a valid version of `eco`."""
+    found = _key(eco, text)
     if found is None:
-        raise ValueError(f"not a version: {text!r}")
+        raise ValueError(f"not a {eco} version: {text!r}")
     return found
 
+
+# ---- names, ids, other fields -------------------------------------------------------------
 
 def package(value, what: str = "package") -> str:
     """A package name (spec §3)."""
@@ -136,8 +234,8 @@ def windows(value) -> list[int]:
     return list(value)
 
 
-def ranges(value) -> list[dict]:
-    """An advisory's ranges: 1 to 10 `{"introduced", "fixed"}` objects (spec §3, §7)."""
+def ranges(eco: str, value) -> list[dict]:
+    """An advisory's ranges in `eco`: 1 to 10 `{"introduced", "fixed"}` objects."""
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must be a list of 1 to 10 ranges")
     result = []
@@ -146,15 +244,15 @@ def ranges(value) -> list[dict]:
         bounds = {}
         for name in ("introduced", "fixed"):
             bound = item[name]
-            bounds[name] = None if bound is None else version(bound, f"a range's {name}")
+            bounds[name] = None if bound is None else version(eco, bound, f"a range's {name}")
         if bounds["introduced"] is not None and bounds["fixed"] is not None and \
-                vkey(bounds["introduced"]) >= vkey(bounds["fixed"]):
+                vkey(eco, bounds["introduced"]) >= vkey(eco, bounds["fixed"]):
             raise Invalid("a range's introduced version must be older than its fixed version")
         result.append(bounds)
     return result
 
 
-def inside(at: tuple, parsed_ranges) -> bool:
+def inside(at, parsed_ranges) -> bool:
     """Whether the version key `at` lies inside any of `parsed_ranges`, a list of
     (introduced key or None, fixed key or None)."""
     for low, high in parsed_ranges:
@@ -163,7 +261,7 @@ def inside(at: tuple, parsed_ranges) -> bool:
     return False
 
 
-def parse_ranges(rows: list[dict]) -> list[tuple]:
+def parse_ranges(eco: str, rows: list[dict]) -> list[tuple]:
     """Ranges as comparable keys for `inside`."""
-    return [(None if r["introduced"] is None else vkey(r["introduced"]),
-             None if r["fixed"] is None else vkey(r["fixed"])) for r in rows]
+    return [(None if r["introduced"] is None else vkey(eco, r["introduced"]),
+             None if r["fixed"] is None else vkey(eco, r["fixed"])) for r in rows]
