@@ -142,4 +142,11 @@ No seat edits another seat's files.
 
 ## 5. Status
 
-- **Stage 1**: PLANNED. Handing off U1–U5 to Builder and independent acceptance test authoring to Checker in parallel.
+- **Stage 1**: VERIFIED AND FROZEN.
+  - Planned: a2962a864f9a4dbd30ea85424ddee181aab5d9b2
+  - Built (product revision): d2994320126d135eaed9de7025eaa7df56e884cf
+  - Verified (VERIFICATION.md): 2d885711078cc9c76e306ee39c9f3e3780670ca2 (VERIFICATION_STATUS: PASSED)
+  - Isolated & normal harness checks: 8/8 passed, claimed stage: 1.
+  - Suites: 56/56 independent acceptance tests + 45/45 Builder tests passed; abrupt-kill durability, offline runtime, 50-request concurrency, and source audit passed.
+  - Ledger coverage: R1-R28 all verified.
+  - Simulator (optimized default vs starting): mean score 55.8 across seeds 1, 2, 3, 7, 42; max-volume seed 5 score 59.4 (94,254,895 vs 232,334,405); slowest request 0.261 s.
