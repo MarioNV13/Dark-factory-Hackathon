@@ -111,4 +111,12 @@ No seat edits another seat's files. `stage-1/` is FROZEN and must not be modifie
 ## 5. Status
 
 - **Stage 1**: VERIFIED AND FROZEN (`d2994320126d135eaed9de7025eaa7df56e884cf` product, `2d885711078cc9c76e306ee39c9f3e3780670ca2` verification, `8dd14d9` status frozen).
-- **Stage 2**: PLANNED. Frozen `stage-1` baseline copied to `stage-2/` at `f783419`. Handing off U1–U5 to Builder and independent Stage 2 acceptance test authoring to Checker in parallel.
+- **Stage 2**: VERIFIED AND FROZEN.
+  - Baseline copy: f7834194d39c8c605320feab58eb8c4929a7574a
+  - Planned: 05bf5301c279ce87feef80650b58f0534d45beee
+  - Built (product revision): f487b69a4d707f9e82456f6071e1ba116b54139c
+  - Verified (VERIFICATION.md): a25836da17a9dc4ab1752a72be8961bfa1481dcb (VERIFICATION_STATUS: PASSED)
+  - Isolated & normal harness checks: Stage 1 + Stage 2 (12/12) passed, claimed stage: 2.
+  - Suites: 93/93 independent acceptance tests (incl. Playwright desktop & phone dashboard checks) + 83/83 Builder tests passed; Stage 1 v1 import & byte-exact replay, clean no-cache Docker build, offline runtime, abrupt-kill durability, 50-request concurrency, and source audit passed.
+  - Ledger coverage: R29-R51 all verified.
+  - Simulator (world_2, optimized default vs starting): mean score 57.2 across seeds 1, 2, 3, 7, 42; max-volume seed 5 score 78.2 (64,239,876 vs 295,188,759); worst request 0.1007 s.
