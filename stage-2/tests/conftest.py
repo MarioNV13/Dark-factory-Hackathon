@@ -56,7 +56,9 @@ class Client:
                 key = f"k{self.count}"
             headers["idempotency-key"] = key
         data = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
-        status, text = self.service.handle(method, path, query, headers, data)
+        status, text, kind = self.service.handle(method, path, query, headers, data)
+        if text and kind.startswith("text/html"):
+            return status, text
         return status, (json.loads(text) if text else None)
 
     def post(self, path, body, token, key="auto"):

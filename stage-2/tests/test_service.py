@@ -140,7 +140,7 @@ def test_exposure_lifecycle(api):
     status, listed = api.get("/exposures", OPS)
     assert status == 200 and listed["has_more"] is False
     assert listed["exposures"] == [{"deployment_id": "d1", "advisory_id": "A1",
-                                    "package": "libz", "version": "1.0.0", "opened_day": 0,
+                                    "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 0,
                                     "fix_by": 30, "exploited": False, "overdue": False}]
     # another vulnerable version keeps the exposure, with its days
     assert scan(api, "d1", 3, libz="1.1.0")[0] == 200
@@ -234,7 +234,7 @@ def test_plan_closes_and_obeys_rules(tmp_path, policy):
     assert status == 201
     want = "1.2.0"
     assert body["plan"] == {"day": 0, "slots": 1, "upgrades": [
-        {"deployment_id": "d1", "package": "libz", "version": want}]}
+        {"deployment_id": "d1", "ecosystem": "plain", "package": "libz", "version": want}]}
     assert api.post("/plans", {"day": 0, "slots": 1}, OPS)[1]["error"]["code"] == \
         "already_planned"
     assert api.post("/plans", {"day": 1, "slots": 1001}, OPS)[0] == 422
@@ -250,7 +250,8 @@ def test_optimized_closes_every_advisory_at_once(api):
                              "ranges": [{"introduced": None, "fixed": "1.3.0"}]}, FEED)
     scan(api, "d1", 0, libz="1.0.0")
     upgrades = api.post("/plans", {"day": 0, "slots": 3}, OPS)[1]["plan"]["upgrades"]
-    assert upgrades == [{"deployment_id": "d1", "package": "libz", "version": "1.3.0"}]
+    assert upgrades == [{"deployment_id": "d1", "ecosystem": "plain", "package": "libz",
+                         "version": "1.3.0"}]
 
 
 def test_plan_uses_spare_slots_only_after_closers(api):

@@ -51,16 +51,19 @@ class App:
         if self.service is None:
             self.service = build_service()
         try:
-            status, text = self.service.handle(
+            status, text, content_type = self.service.handle(
                 scope["method"], scope["path"], scope.get("query_string", b"").decode("latin-1"),
                 headers, b"".join(chunks))
         except Exception:  # pylint: disable=broad-exception-caught
             log.error("unhandled error:\n%s", traceback.format_exc())
-            status, text = 500, error_text("internal", "internal error")
+            status, text, content_type = 500, error_text("internal", "internal error"), \
+                "application/json"
         payload = b"" if text is None else text.encode("utf-8")
         response_headers = [(b"content-length", str(len(payload)).encode())]
         if text is not None:
-            response_headers.append((b"content-type", b"application/json"))
+            response_headers.append((b"content-type", content_type.encode("latin-1")))
+            if content_type.startswith("text/html"):
+                response_headers.append((b"cache-control", b"no-store"))
         await send({"type": "http.response.start", "status": status,
                     "headers": response_headers})
         await send({"type": "http.response.body", "body": payload})

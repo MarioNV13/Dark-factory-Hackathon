@@ -1,6 +1,6 @@
 """Request handling: routing, the spec §4 check order, every endpoint, idempotency (§12) and
 state transfer (§13). Framework-free: `Service.handle` takes the parts of an HTTP request and
-returns (status, JSON text or None).
+returns (status, body text or None, content type).
 
 All processing is synchronous and runs on one thread, so requests are applied one at a time
 in arrival order; the store is written before an answer leaves.
@@ -13,10 +13,13 @@ from urllib.parse import parse_qsl
 
 from . import planner
 from . import validation as V
+from .dashboard import PAGE
 from .state import State, team_caller
 
 EXPORT_FORMAT = "exposure-service-state"
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2          # stage 2's layout; stage 1's documents (version 1) still import
+JSON = "application/json"
+HTML = "text/html; charset=utf-8"
 
 
 class ApiError(Exception):
@@ -51,17 +54,21 @@ def checksum(state_doc: dict) -> str:
 ROUTES = {
     ("POST", ("tokens",)): ("tokens", {"ops"}),
     ("POST", ("releases",)): ("releases", {"feed"}),
+    ("POST", ("yanks",)): ("yanks", {"feed"}),
     ("POST", ("advisories",)): ("advisories", {"feed"}),
     ("GET", ("advisories", "{id}")): ("get_advisory", {"ops"}),
     ("POST", ("advisories", "{id}", "exploited")): ("exploited", {"feed"}),
     ("GET", ("deployments", "{id}")): ("get_deployment", {"ops", "team"}),
     ("POST", ("deployments", "{id}", "scans")): ("scans", {"scanner"}),
     ("POST", ("deployments", "{id}", "changes")): ("changes", {"ops"}),
+    ("POST", ("freezes",)): ("freezes", {"ops", "team"}),
     ("GET", ("exposures",)): ("exposures", {"ops", "team"}),
     ("POST", ("plans",)): ("plans", {"ops"}),
     ("GET", ("summary",)): ("summary", {"ops"}),
 }
 PATTERNS = {pattern for _, pattern in ROUTES}
+PUBLIC = {"/health": "GET", "/dashboard": "GET", "/_test/reset": "POST",
+          "/_test/export": "GET", "/_test/import": "POST"}
 
 
 def match(segments: list[str]):
@@ -80,7 +87,12 @@ def match(segments: list[str]):
     return None, None
 
 
-class Service:
+def package_of(body: dict, where: str = "body") -> tuple:
+    """The validated (ecosystem, package) a body or entry names."""
+    return V.ecosystem(body, where), V.package(body["package"])
+
+
+class Service:  # pylint: disable=too-many-public-methods
     """The Exposure service over a `Storage`."""
 
     def __init__(self, storage, policy: str = "optimized"):
@@ -107,29 +119,25 @@ class Service:
     # ---- HTTP entry point -----------------------------------------------------------------
 
     def handle(self, method: str, path: str, query: str, headers: dict,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-               body: bytes) -> tuple[int, str | None]:
-        """Answer one request: (status, JSON text, or None for no body)."""
+               body: bytes) -> tuple[int, str | None, str]:
+        """Answer one request: (status, body text or None, content type)."""
         try:
             return self._handle(method, path, query, headers, body)
         except ApiError as error:
-            return error.status, error_text(error.code, error.message)
+            return error.status, error_text(error.code, error.message), JSON
 
     def _handle(self, method, path, query, headers, body):  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-return-statements
-        if path == "/health":
-            if method != "GET":
-                raise ApiError(405, "method_not_allowed", "use GET")
-            return 200, dumps({"status": "ok"})
-        if path == "/_test/reset":
-            if method != "POST":
-                raise ApiError(405, "method_not_allowed", "use POST")
-            return self.reset(body)
-        if path == "/_test/export":
-            if method != "GET":
-                raise ApiError(405, "method_not_allowed", "use GET")
-            return 200, dumps(self.export())
-        if path == "/_test/import":
-            if method != "POST":
-                raise ApiError(405, "method_not_allowed", "use POST")
+        if path in PUBLIC:
+            if method != PUBLIC[path]:
+                raise ApiError(405, "method_not_allowed", f"use {PUBLIC[path]}")
+            if path == "/health":
+                return 200, dumps({"status": "ok"}), JSON
+            if path == "/dashboard":
+                return 200, PAGE, HTML
+            if path == "/_test/reset":
+                return self.reset(body)
+            if path == "/_test/export":
+                return 200, dumps(self.export()), JSON
             return self.import_(body)
         segments = path.split("/")[1:] if path.startswith("/") else []
         pattern, ids = match(segments)
@@ -148,8 +156,8 @@ class Service:
         # 3. the ids in the path
         self.check_path(name, caller, ids)
         if method == "GET":
-            return 200, dumps(getattr(self, f"get_{name}" if not name.startswith("get_")
-                                      else name)(caller, ids, query))
+            reader = getattr(self, name if name.startswith("get_") else f"get_{name}")
+            return 200, dumps(reader(caller, ids, query)), JSON
         # 4. the body and the key
         key = headers.get("idempotency-key")
         if key is None or not 1 <= len(key) <= 200:
@@ -161,7 +169,8 @@ class Service:
         except V.Invalid as error:
             raise ApiError(422, "validation_failed", str(error)) from None
         # 5.-7. the repeated key, stale_time and the state
-        return self.mutate(caller, name, ids, parsed, key, path)
+        status, text = self.mutate(caller, name, ids, parsed, key, path)
+        return status, text, JSON
 
     def authenticate(self, header) -> str:
         """The caller a bearer token names (spec §5)."""
@@ -254,31 +263,50 @@ class Service:
         state.caller_of[new] = whom
         return 200, {"token": {**shown, "day": body["day"]}}, None
 
-    # ---- releases (spec §6) ---------------------------------------------------------------
+    # ---- releases (spec §6) and yanks (stage 2) -------------------------------------------
 
     @staticmethod
     def validate_releases(body) -> None:
-        V.fields(body, ("package", "version", "day"))
-        V.package(body["package"])
-        V.version(body["version"])
+        V.fields(body, ("package", "version", "day"), ("ecosystem",))
+        eco, _ = package_of(body)
+        V.version(eco, body["version"])
         V.day(body["day"])
 
     def do_releases(self, _caller, _ids, body, _forced):
-        package, version = body["package"], body["version"]
-        if version in self.state.releases.get(package, ()):
-            raise ApiError(409, "already_released", f"{package} {version} is already released")
-        self.state.add_release(package, version, body["day"])
-        return 201, {"release": {"package": package, "version": version,
-                                 "day": body["day"]}}, None
+        pkg = package_of(body)
+        if self.state.key(pkg, body["version"]) in self.state.releases.get(pkg, ()):
+            raise ApiError(409, "already_released",
+                           f"{pkg[0]} {pkg[1]} {body['version']} is already released")
+        self.state.add_release(pkg, body["version"], body["day"])
+        return 201, {"release": {"ecosystem": pkg[0], "package": pkg[1],
+                                 "version": body["version"], "day": body["day"]}}, None
+
+    validate_yanks = validate_releases
+
+    def do_yanks(self, _caller, _ids, body, _forced):
+        state = self.state
+        pkg = package_of(body)
+        key = state.key(pkg, body["version"])
+        release = state.releases.get(pkg, {}).get(key)
+        if release is None:
+            raise ApiError(409, "unknown_release",
+                           f"{pkg[0]} {pkg[1]} {body['version']} has not been released")
+        if key in state.yanked.get(pkg, ()):
+            raise ApiError(409, "already_yanked",
+                           f"{pkg[0]} {pkg[1]} {release[0]} is already yanked")
+        state.yanked.setdefault(pkg, {})[key] = body["day"]
+        return 200, {"yank": {"ecosystem": pkg[0], "package": pkg[1], "version": release[0],
+                              "day": body["day"]}}, None
 
     # ---- advisories (spec §7) -------------------------------------------------------------
 
     @staticmethod
     def validate_advisories(body) -> None:
-        V.fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+        V.fields(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"),
+                 ("ecosystem",))
         V.ident(body["advisory_id"], "advisory_id")
-        V.package(body["package"])
-        V.ranges(body["ranges"])
+        eco, _ = package_of(body)
+        V.ranges(eco, body["ranges"])
         V.integer(body["severity"], 0, 100, "severity")
         V.integer(body["likelihood"], 0, 1000, "likelihood")
         V.day(body["day"])
@@ -288,8 +316,9 @@ class Service:
         advisory_id = body["advisory_id"]
         if advisory_id in state.advisories:
             raise ApiError(409, "already_exists", f"advisory {advisory_id} already exists")
-        record = {"advisory_id": advisory_id, "package": body["package"],
-                  "ranges": V.ranges(body["ranges"]), "severity": body["severity"],
+        eco, name = package_of(body)
+        record = {"advisory_id": advisory_id, "ecosystem": eco, "package": name,
+                  "ranges": V.ranges(eco, body["ranges"]), "severity": body["severity"],
                   "likelihood": body["likelihood"], "published_day": body["day"],
                   "exploited_day": None}
         state.add_advisory(record)
@@ -311,7 +340,7 @@ class Service:
     def get_advisory(self, _caller, ids, _query):
         return {"advisory": self.state.advisories[ids[0]]}
 
-    # ---- deployments and scans (spec §8) --------------------------------------------------
+    # ---- deployments, scans, changes (spec §8) and freezes (stage 2) ----------------------
 
     @staticmethod
     def validate_scans(body) -> None:
@@ -321,21 +350,24 @@ class Service:
             raise V.Invalid("packages must be a list")
         seen = set()
         for item in body["packages"]:
-            V.fields(item, ("package", "version"), where="a package")
-            V.package(item["package"])
-            V.version(item["version"])
-            if item["package"] in seen:
-                raise V.Invalid(f"package {item['package']} is listed twice")
-            seen.add(item["package"])
+            V.fields(item, ("package", "version"), ("ecosystem",), where="a package")
+            pkg = package_of(item, "a package")
+            V.version(pkg[0], item["version"])
+            if pkg in seen:
+                raise V.Invalid(f"package {pkg[0]} {pkg[1]} is listed twice")
+            seen.add(pkg)
 
     def do_scans(self, _caller, ids, body, _forced):
         state = self.state
+        running = {}
         for item in body["packages"]:
-            if item["version"] not in state.releases.get(item["package"], ()):
+            pkg = package_of(item)
+            if state.key(pkg, item["version"]) not in state.releases.get(pkg, ()):
                 raise ApiError(409, "unknown_release",
-                               f"{item['package']} {item['version']} has not been released")
+                               f"{pkg[0]} {pkg[1]} {item['version']} has not been released")
+            running[pkg] = item["version"]
         deployment_id = ids[0]
-        state.set_running(deployment_id, {i["package"]: i["version"] for i in body["packages"]})
+        state.set_running(deployment_id, running)
         state.deployments[deployment_id]["last_scan_day"] = body["day"]
         state.refresh(deployment_id, body["day"])
         return 200, {"deployment": state.deployment_view(deployment_id)}, None
@@ -362,19 +394,31 @@ class Service:
             record["windows"] = list(body["windows"])
         return 200, {"deployment": self.state.deployment_view(ids[0])}, None
 
-    # ---- exposures (spec §9) --------------------------------------------------------------
+    @staticmethod
+    def validate_freezes(body) -> None:
+        V.fields(body, ("deployment_id", "from", "until", "day"))
+        V.ident(body["deployment_id"], "deployment_id")
+        V.day(body["day"])
+        V.day(body["from"], "from")
+        V.day(body["until"], "until")
+        if body["from"] < body["day"]:
+            raise V.Invalid("from must be at least day")
+        if body["until"] < body["from"]:
+            raise V.Invalid("until must be at least from")
 
-    def get_exposures(self, caller, _ids, query):
+    def do_freezes(self, caller, _ids, body, _forced):
+        deployment_id = body["deployment_id"]
+        self.visible_deployment(caller, deployment_id)
+        self.state.freezes.setdefault(deployment_id, []).append(
+            (body["from"], body["until"], body["day"]))
+        return 201, {"freeze": {"deployment_id": deployment_id, "from": body["from"],
+                                "until": body["until"], "day": body["day"]}}, None
+
+    # ---- exposures (spec §9, stage 2) -----------------------------------------------------
+
+    def get_exposures(self, caller, _ids, query):  # pylint: disable=too-many-locals
         state = self.state
         params = dict(parse_qsl(query, keep_blank_values=True))
-        if "deployment_id" in params:
-            self.visible_deployment(caller, params["deployment_id"])
-            scope = [params["deployment_id"]]
-        elif caller.startswith("team:"):
-            team_id = caller.split(":", 1)[1]
-            scope = [d for d, r in state.deployments.items() if r["team_id"] == team_id]
-        else:
-            scope = list(state.deployments)
         limit = 100
         if "limit" in params:
             text = params["limit"]
@@ -389,14 +433,27 @@ class Service:
                 raise ApiError(422, "validation_failed",
                                "after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
-        keys = sorted((d, a) for d in scope for a in state.exposures.get(d, ()))
+        eco = params.get("ecosystem")
+        if eco is not None and eco not in V.ECOSYSTEMS:
+            raise ApiError(422, "validation_failed",
+                           f"ecosystem must be one of {', '.join(V.ECOSYSTEMS)}")
+        if "deployment_id" in params:
+            self.visible_deployment(caller, params["deployment_id"])
+            scope = [params["deployment_id"]]
+        elif caller.startswith("team:"):
+            team_id = caller.split(":", 1)[1]
+            scope = [d for d, r in state.deployments.items() if r["team_id"] == team_id]
+        else:
+            scope = list(state.deployments)
+        keys = sorted((d, a) for d in scope for a, e in state.exposures.get(d, {}).items()
+                      if eco is None or e["pkg"][0] == eco)
         if after is not None:
             keys = [k for k in keys if k > after]
         page = keys[:limit]
         return {"exposures": [state.exposure_view(d, a, state.exposures[d][a]) for d, a in page],
                 "has_more": len(keys) > limit}
 
-    # ---- plans (spec §10) -----------------------------------------------------------------
+    # ---- plans (spec §10, stage 2) --------------------------------------------------------
 
     @staticmethod
     def validate_plans(body) -> None:
@@ -441,7 +498,7 @@ class Service:
             raise ApiError(422, "validation_failed", str(error)) from None
         self.storage.replace(fresh.to_doc())
         self.state = fresh
-        return 204, None
+        return 204, None, JSON
 
     @staticmethod
     def reset_state(body) -> State:
@@ -494,16 +551,21 @@ class Service:
                 "checksum": checksum(doc)}
 
     def import_(self, body: bytes):
-        """POST /_test/import: restore an exported document, or 422 changing nothing."""
+        """POST /_test/import: restore a document this service or the stage-1 service
+        exported, or 422 changing nothing."""
         try:
             parsed = V.parse_json(body)
             V.fields(parsed, ("format", "version", "state", "checksum"), where="the document")
-            if parsed["format"] != EXPORT_FORMAT or parsed["version"] != EXPORT_VERSION:
+            if parsed["format"] != EXPORT_FORMAT or parsed["version"] not in (1, 2) or \
+                    type(parsed["version"]) is not int:  # pylint: disable=unidiomatic-typecheck
                 raise V.Invalid("not a document this service exported")
             if not isinstance(parsed["state"], dict) or \
                     parsed["checksum"] != checksum(parsed["state"]):
                 raise V.Invalid("the document's checksum does not match")
-            fresh = State.from_doc(parsed["state"])
+            doc = parsed["state"]
+            if parsed["version"] == 1:
+                doc = State.upgrade_v1(doc)
+            fresh = State.from_doc(doc)
         except V.Invalid as error:
             raise ApiError(422, "validation_failed", str(error)) from None
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -511,4 +573,4 @@ class Service:
                 from None
         self.storage.replace(fresh.to_doc())
         self.state = fresh
-        return 204, None
+        return 204, None, JSON
