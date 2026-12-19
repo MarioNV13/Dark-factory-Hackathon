@@ -410,6 +410,9 @@ def _dashboard_fixture(client, post):
     return api
 
 
+VIEWPORTS = [{"width": 1280, "height": 900}, {"width": 390, "height": 844}]
+
+
 def test_R48_dashboard_public_html_and_non_get_405(client):
     api = stage2_reset(client)
     response = client().get("/dashboard")
@@ -420,14 +423,15 @@ def test_R48_dashboard_public_html_and_non_get_405(client):
     require(client().post("/dashboard", json={}), 405, "method_not_allowed")
 
 
-def test_R49_R50_dashboard_auth_filter_refresh_rows_and_no_external_assets(client, post):
+@pytest.mark.parametrize("viewport", VIEWPORTS)
+def test_R49_R50_dashboard_auth_filter_refresh_rows_and_no_external_assets(client, post, viewport):
     api = _dashboard_fixture(client, post)
     base = os.environ.get("STAGE1_BASE_URL", "http://127.0.0.1:8080")
     origin = f"{urlparse(base).scheme}://{urlparse(base).netloc}"
     outside = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page()
+        page = browser.new_page(viewport=viewport)
         page.on("request", lambda request: outside.append(request.url)
                 if f"{urlparse(request.url).scheme}://{urlparse(request.url).netloc}" != origin else None)
         page.goto(base.rstrip("/") + "/dashboard")
@@ -484,12 +488,13 @@ def test_R49_R50_dashboard_auth_filter_refresh_rows_and_no_external_assets(clien
 
 
 @pytest.mark.parametrize("bad_token", ["", "bogus", "team-1", "feed-1", "scanner-1"])
-def test_R49_dashboard_rejects_non_ops_tokens_without_exposing_fleet(client, bad_token):
+@pytest.mark.parametrize("viewport", VIEWPORTS)
+def test_R49_dashboard_rejects_non_ops_tokens_without_exposing_fleet(client, bad_token, viewport):
     stage2_reset(client)
     base = os.environ.get("STAGE1_BASE_URL", "http://127.0.0.1:8080")
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page()
+        page = browser.new_page(viewport=viewport)
         page.goto(base.rstrip("/") + "/dashboard")
         page.get_by_test_id("dashboard-token").fill(bad_token)
         page.get_by_test_id("dashboard-open").click()
@@ -499,31 +504,15 @@ def test_R49_dashboard_rejects_non_ops_tokens_without_exposing_fleet(client, bad
         browser.close()
 
 
-def test_R49_dashboard_hides_fleet_after_team_token_is_retired(client, post):
+@pytest.mark.parametrize("viewport", VIEWPORTS)
+def test_R49_dashboard_hides_fleet_after_team_token_is_retired(client, post, viewport):
     api = stage2_reset(client)
     require(post(api["ops"], "/tokens", {
         "team_id": "t1", "token": "team-1-new", "day": 0}), 200)
     base = os.environ.get("STAGE1_BASE_URL", "http://127.0.0.1:8080")
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
-        page = browser.new_page()
-        page.goto(base.rstrip("/") + "/dashboard")
-        page.get_by_test_id("dashboard-token").fill("team-1")
-        page.get_by_test_id("dashboard-open").click()
-        page.wait_for_selector('[data-testid="dashboard-error"]:visible')
-        assert page.locator('[data-testid^="summary-"]:visible').count() == 0
-        assert page.locator('[data-testid^="exposure-"]:visible').count() == 0
-        browser.close()
-
-
-def test_R49_dashboard_hides_fleet_after_team_token_is_retired(client, post):
-    api = stage2_reset(client)
-    require(post(api["ops"], "/tokens", {
-        "team_id": "t1", "token": "team-1-new", "day": 0}), 200)
-    base = os.environ.get("STAGE1_BASE_URL", "http://127.0.0.1:8080")
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        page = browser.new_page()
+        page = browser.new_page(viewport=viewport)
         page.goto(base.rstrip("/") + "/dashboard")
         page.get_by_test_id("dashboard-token").fill("team-1")
         page.get_by_test_id("dashboard-open").click()
