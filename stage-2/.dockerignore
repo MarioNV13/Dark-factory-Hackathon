@@ -1,0 +1,10 @@
+.git
+**/__pycache__
+**/*.pyc
+.pytest_cache
+tests
+acceptance_tests
+PLAN.md
+VERIFICATION.md
+RUN.md
+*.db
