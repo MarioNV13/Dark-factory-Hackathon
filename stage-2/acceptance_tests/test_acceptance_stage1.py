@@ -485,7 +485,7 @@ def test_R24_plans_obey_windows_slots_and_do_not_change_scanned_state(client, po
     assert len(plan["upgrades"]) <= 1
     assert plan["upgrades"] and plan["upgrades"][0]["deployment_id"] == "d1"
     assert api["ops"].get("/deployments/d1").json()["deployment"]["packages"] == [
-        {"package": "libz", "version": "1.0.0"}
+        {"ecosystem": "plain", "package": "libz", "version": "1.0.0"}
     ]
     require(post(api["ops"], "/plans", {"day": 3, "slots": 1}), 409, "already_planned")
     require(post(api["ops"], "/plans", {"day": 4, "slots": -1}), 422,
