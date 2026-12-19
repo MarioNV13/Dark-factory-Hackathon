@@ -414,7 +414,9 @@ def test_R48_dashboard_public_html_and_non_get_405(client):
     api = stage2_reset(client)
     response = client().get("/dashboard")
     require(response, 200)
-    assert response.headers.get("Content-Type", "").lower().startswith("text/html; charset=utf-8")
+    content_type = next((value for key, value in response.headers.items()
+                         if key.lower() == "content-type"), "")
+    assert content_type.lower().startswith("text/html; charset=utf-8")
     require(client().post("/dashboard", json={}), 405, "method_not_allowed")
 
 
