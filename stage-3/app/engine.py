@@ -7,6 +7,7 @@ in arrival order; the store is written before an answer leaves.
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 from urllib.parse import parse_qsl
@@ -14,10 +15,10 @@ from urllib.parse import parse_qsl
 from . import planner
 from . import validation as V
 from .dashboard import PAGE
-from .state import State, team_caller
+from .state import State, team_caller, weight
 
 EXPORT_FORMAT = "exposure-service-state"
-EXPORT_VERSION = 2          # stage 2's layout; stage 1's documents (version 1) still import
+EXPORT_VERSION = 3          # stage 3's layout; stage 1 and 2 documents (1, 2) still import
 JSON = "application/json"
 HTML = "text/html; charset=utf-8"
 
@@ -267,21 +268,30 @@ class Service:  # pylint: disable=too-many-public-methods
 
     @staticmethod
     def validate_releases(body) -> None:
-        V.fields(body, ("package", "version", "day"), ("ecosystem",))
-        eco, _ = package_of(body)
+        V.fields(body, ("package", "version", "day"), ("ecosystem", "requires"))
+        eco, name = package_of(body)
         V.version(eco, body["version"])
         V.day(body["day"])
+        if "requires" in body:
+            V.requires(eco, name, body["requires"])
 
     def do_releases(self, _caller, _ids, body, _forced):
         pkg = package_of(body)
         if self.state.key(pkg, body["version"]) in self.state.releases.get(pkg, ()):
             raise ApiError(409, "already_released",
                            f"{pkg[0]} {pkg[1]} {body['version']} is already released")
-        self.state.add_release(pkg, body["version"], body["day"])
+        requires = V.requires(pkg[0], pkg[1], body.get("requires", []))
+        self.state.add_release(pkg, body["version"], body["day"], requires)
         return 201, {"release": {"ecosystem": pkg[0], "package": pkg[1],
-                                 "version": body["version"], "day": body["day"]}}, None
+                                 "version": body["version"], "day": body["day"],
+                                 "requires": requires}}, None
 
-    validate_yanks = validate_releases
+    @staticmethod
+    def validate_yanks(body) -> None:
+        V.fields(body, ("package", "version", "day"), ("ecosystem",))
+        eco, _ = package_of(body)
+        V.version(eco, body["version"])
+        V.day(body["day"])
 
     def do_yanks(self, _caller, _ids, body, _forced):
         state = self.state
@@ -369,11 +379,20 @@ class Service:  # pylint: disable=too-many-public-methods
         deployment_id = ids[0]
         state.set_running(deployment_id, running)
         state.deployments[deployment_id]["last_scan_day"] = body["day"]
+        state.note_scan(deployment_id, body["day"])
         state.refresh(deployment_id, body["day"])
         return 200, {"deployment": state.deployment_view(deployment_id)}, None
 
-    def get_deployment(self, _caller, ids, _query):
-        return {"deployment": self.state.deployment_view(ids[0])}
+    def as_of(self, params: dict):
+        """The validated `as_of` of a read (stage 3), or None."""
+        try:
+            return V.as_of(params, self.state.min_as_of, self.state.highest)
+        except V.Invalid as error:
+            raise ApiError(422, "validation_failed", str(error)) from None
+
+    def get_deployment(self, _caller, ids, query):
+        day = self.as_of(dict(parse_qsl(query, keep_blank_values=True)))
+        return {"deployment": self.state.deployment_view(ids[0], day)}
 
     @staticmethod
     def validate_changes(body) -> None:
@@ -392,6 +411,7 @@ class Service:  # pylint: disable=too-many-public-methods
             record["criticality"] = body["criticality"]
         if "windows" in body:
             record["windows"] = list(body["windows"])
+        self.state.note_meta(ids[0], body["day"])
         return 200, {"deployment": self.state.deployment_view(ids[0])}, None
 
     @staticmethod
@@ -433,6 +453,7 @@ class Service:  # pylint: disable=too-many-public-methods
                 raise ApiError(422, "validation_failed",
                                "after must be <deployment_id>/<advisory_id>")
             after = (parts[0], parts[1])
+        day = self.as_of(params)
         eco = params.get("ecosystem")
         if eco is not None and eco not in V.ECOSYSTEMS:
             raise ApiError(422, "validation_failed",
@@ -444,14 +465,24 @@ class Service:  # pylint: disable=too-many-public-methods
             team_id = caller.split(":", 1)[1]
             scope = [d for d, r in state.deployments.items() if r["team_id"] == team_id]
         else:
-            scope = list(state.deployments)
-        keys = sorted((d, a) for d in scope for a, e in state.exposures.get(d, {}).items()
-                      if eco is None or e["pkg"][0] == eco)
-        if after is not None:
-            keys = [k for k in keys if k > after]
-        page = keys[:limit]
-        return {"exposures": [state.exposure_view(d, a, state.exposures[d][a]) for d, a in page],
-                "has_more": len(keys) > limit}
+            scope = None
+        when = state.highest if day is None else day
+        wanted = None if scope is None else set(scope)
+        rows = state.open_rows(when)
+        start = 0 if after is None else \
+            bisect.bisect_right(rows, after, key=lambda row: (row[0], row[1]))
+        shown, more = [], False
+        for index in range(start, len(rows)):
+            deployment_id, advisory_id, row = rows[index]
+            if (wanted is not None and deployment_id not in wanted) or \
+                    (eco is not None and row[0][0] != eco):
+                continue
+            if len(shown) == limit:
+                more = True
+                break
+            via = state.via_of(deployment_id, when).get(row[0], [])
+            shown.append(state.exposure_row(deployment_id, advisory_id, row, via, when))
+        return {"exposures": shown, "has_more": more}
 
     # ---- plans (spec §10, stage 2) --------------------------------------------------------
 
@@ -474,16 +505,20 @@ class Service:  # pylint: disable=too-many-public-methods
 
     # ---- summary (spec §11) ---------------------------------------------------------------
 
-    def get_summary(self, _caller, _ids, _query):
+    def get_summary(self, _caller, _ids, query):
         state = self.state
-        day = state.highest
+        asked = self.as_of(dict(parse_qsl(query, keep_blank_values=True)))
+        day = state.highest if asked is None else asked
         count = overdue = exploited = risk = 0
-        for deployment_id, held in state.exposures.items():
-            for advisory_id, exposure in held.items():
-                count += 1
-                overdue += day > exposure["fix_by"]
-                exploited += state.advisories[advisory_id]["exploited_day"] is not None
-                risk += state.weight_of(deployment_id, advisory_id, exposure, day)
+        for deployment_id, advisory_id, row in state.open_rows(day):
+            due = row[3]
+            advisory = state.advisories[advisory_id]
+            flagged = advisory["exploited_day"]
+            count += 1
+            overdue += day > due
+            exploited += flagged is not None and flagged <= day
+            risk += weight(state.meta_at(deployment_id, day)[0], advisory["severity"],
+                           flagged, day, due)
         return {"day": day, "open_exposures": count, "overdue": overdue,
                 "exploited_open": exploited, "risk": risk}
 
@@ -542,6 +577,7 @@ class Service:  # pylint: disable=too-many-public-methods
         for value, caller in tokens.items():
             state.token_of[caller] = value
             state.caller_of[value] = caller
+        state.seed_history(0)
         return state
 
     def export(self) -> dict:
@@ -551,12 +587,12 @@ class Service:  # pylint: disable=too-many-public-methods
                 "checksum": checksum(doc)}
 
     def import_(self, body: bytes):
-        """POST /_test/import: restore a document this service or the stage-1 service
-        exported, or 422 changing nothing."""
+        """POST /_test/import: restore a document this service or the stage-1 or stage-2
+        service exported, or 422 changing nothing."""
         try:
             parsed = V.parse_json(body)
             V.fields(parsed, ("format", "version", "state", "checksum"), where="the document")
-            if parsed["format"] != EXPORT_FORMAT or parsed["version"] not in (1, 2) or \
+            if parsed["format"] != EXPORT_FORMAT or parsed["version"] not in (1, 2, 3) or \
                     type(parsed["version"]) is not int:  # pylint: disable=unidiomatic-typecheck
                 raise V.Invalid("not a document this service exported")
             if not isinstance(parsed["state"], dict) or \
@@ -565,7 +601,7 @@ class Service:  # pylint: disable=too-many-public-methods
             doc = parsed["state"]
             if parsed["version"] == 1:
                 doc = State.upgrade_v1(doc)
-            fresh = State.from_doc(doc)
+            fresh = State.from_doc(doc, legacy=parsed["version"] < 3)
         except V.Invalid as error:
             raise ApiError(422, "validation_failed", str(error)) from None
         except (KeyError, TypeError, ValueError, AttributeError):
