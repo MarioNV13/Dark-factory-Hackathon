@@ -1,5 +1,5 @@
 """Patch planning (spec §1 rules 3 and 4, §10, §14; stage 2 "Plans", yanks and freezes;
-stage 3 requirements).
+stage 3 requirements; stage 4 accepted risk).
 
 Slots: each `plain` upgrade takes a slot of its own; the upgrades of one `wren`, `heron` or
 `crane` package to the same version take one slot together, on any number of deployments.
@@ -7,14 +7,17 @@ Rule 3 allows only deployments in their windows and not frozen on the plan's day
 packages they run, only released, not yanked versions newer than the running one, and (stage
 3) only sets of upgrades of a deployment after which every requirement of or on an upgraded
 package holds. Rule 4: slots may stay unused only when no set of upgrades of one deployment,
-which rule 3 allows to join the plan, would close an open exposure.
+which rule 3 allows to join the plan, would close an open exposure; an exposure accepted on
+the plan's day does not count (stage 4).
 
 Two policies:
 
-* `starting` — the stage-3 starting policy, verbatim, kept for comparison.
+* `starting` — the stage-4 starting policy (stage 3's, with every exposure accepted on the
+  plan's day left off the list), verbatim, kept for comparison.
 * `optimized` — the default. Every (deployment, package, version) move gets a value: the
   expected loss (§11, with the advisory's likelihood as the chance of exploitation and the
-  5x overdue factor) over the next `HORIZON` days of the exposures it closes, plus small
+  5x overdue factor; nothing on days an acceptance covers) over the next `HORIZON` days of
+  the exposures it closes, plus small
   credits for moving past versions advisories often cover and for freshness, minus the
   expected loss of any exposure it would open. Each worthwhile move is completed into a
   bundle that rule 3 allows (mending each broken requirement by moving the required package
@@ -236,13 +239,16 @@ class Closers:
 
 
 def _listed(state, day: int, closing: Closers) -> list:
-    """§14's list: open exposures on deployments plannable on `day` that some newer release
-    would close, by weight on `day` (highest first), then deployment, then advisory."""
+    """§14's list: open exposures, not accepted on `day`, on deployments plannable on `day`
+    that some newer release would close, by weight on `day` (highest first), then
+    deployment, then advisory."""
     listed = []
     for deployment_id, held in state.exposures.items():
         if not held or not state.plannable(deployment_id, day):
             continue
         for advisory_id, exposure in held.items():
+            if state.accepted_until(deployment_id, advisory_id, day) is not None:
+                continue
             closers = closing(exposure["pkg"], exposure["version"], advisory_id)
             if closers:
                 listed.append((-state.weight_of(deployment_id, advisory_id, exposure, day),
@@ -316,17 +322,20 @@ def _exploit_factor(advisory: dict, day: int, horizon: int) -> list[float]:
     return factors
 
 
-def _expected(criticality: int, advisory: dict, due: int, day: int, factors: list[float]) -> float:
-    """Expected weight of an exposure summed over the horizon from `day`."""
+def _expected(criticality: int, advisory: dict, due: int, day: int, factors: list[float],  # pylint: disable=too-many-arguments,too-many-positional-arguments
+              accepted: int | None = None) -> float:
+    """Expected weight of an exposure summed over the horizon from `day`; nothing on the
+    days up to `accepted`, the end of an acceptance covering `day`."""
     base = criticality * advisory["severity"]
+    skip = -1 if accepted is None else accepted - day
     return sum(base * factor * (OVERDUE if day + offset > due else 1)
-               for offset, factor in enumerate(factors))
+               for offset, factor in enumerate(factors) if offset > skip)
 
 
 def _covered_share(state, pkg: tuple, key) -> float:
     """The share of the package's advisories whose ranges contain the version: how likely a
     future advisory of the package is to cover it."""
-    total = len(state.adv_by_pkg.get(pkg, ()))
+    total = sum(1 for a in state.adv_by_pkg.get(pkg, ()) if a not in state.gone)
     return len(state.cover(pkg, key)) / total if total else 0.0
 
 
@@ -371,22 +380,24 @@ class Values:
         running = state.key(pkg, state.deployments[deployment_id]["packages"][pkg])
         opened = self.opened(deployment_id).get(pkg, {})
         if opened:
-            found = self._table(pkg, running, criticality, opened)
+            found = self._table(deployment_id, pkg, running, criticality, opened)
         else:
             # with nothing open, every value is proportional to the criticality
             unit = self._units.get((pkg, running))
             if unit is None:
-                unit = self._table(pkg, running, 1, {})
+                unit = self._table(None, pkg, running, 1, {})
                 self._units[(pkg, running)] = unit
             found = {key: (value * criticality, closes, primary)
                      for key, (value, closes, primary) in unit.items()}
         self._tables[(deployment_id, pkg)] = found
         return found
 
-    def _table(self, pkg: tuple, running, criticality: int, opened: dict) -> dict:  # pylint: disable=too-many-locals
+    def _table(self, deployment_id, pkg: tuple, running, criticality: int,  # pylint: disable=too-many-locals,too-many-arguments,too-many-positional-arguments
+               opened: dict) -> dict:
         state, day = self.state, self.day
         saved = {a: _expected(criticality, state.advisories[a], e["fix_by"], day,
-                              self.factors(a)) for a, e in opened.items()}
+                              self.factors(a), state.accepted_until(deployment_id, a, day))
+                 for a, e in opened.items()}
         rate = (len(state.adv_by_pkg.get(pkg, ())) + 0.5) / (day + 7.0)
         prevent = PREVENTION * criticality * self.mean_severity * rate
         here = _covered_share(state, pkg, running)
@@ -525,7 +536,8 @@ def _sweep(state, day: int, draft: Draft, values: Values) -> None:
             for advisory_id, exposure in held.items():
                 pkg = exposure["pkg"]
                 if (deployment_id, advisory_id) in hopeless or \
-                        pkg in draft.moves.get(deployment_id, ()):
+                        pkg in draft.moves.get(deployment_id, ()) or \
+                        state.accepted_until(deployment_id, advisory_id, day) is not None:
                     continue
                 table = values.table(deployment_id, pkg)
                 closers = sorted(closing(pkg, exposure["version"], advisory_id),
