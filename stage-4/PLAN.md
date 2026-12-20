@@ -120,4 +120,16 @@ No seat edits another seat's files. `stage-1/`, `stage-2/`, and `stage-3/` are *
 - **Stage 1**: VERIFIED AND FROZEN (`d2994320126d135eaed9de7025eaa7df56e884cf` product, `2d885711078cc9c76e306ee39c9f3e3780670ca2` verification, `8dd14d9` status frozen).
 - **Stage 2**: VERIFIED AND FROZEN (`f487b69a4d707f9e82456f6071e1ba116b54139c` product, `a25836da17a9dc4ab1752a72be8961bfa1481dcb` verification, `7ecd55d` status frozen).
 - **Stage 3**: VERIFIED AND FROZEN (`e70c3065285af2a045f36a4c350027b5fa05cd7b` product, `2b40340ba6ed018681293ed548db7826d4721cc3` verification, `58989ac5c21917fd9bf4795b6507025a61ec2f65` status frozen).
-- **Stage 4**: PLANNED. Frozen `stage-3` baseline copied to `stage-4/` at `8a5541c05de6861c15b34698f1a46b47f34270c3`. Frozen Stage 3 export fixture generated at `C:\Users\mario\band-work\checks\stage3-export-fixture.json` (manifest `stage3-export-manifest.json`). Handing off U1-U5 to Builder and independent Stage 4 acceptance test authoring to Checker in parallel.
+- **Stage 4**: VERIFIED AND FROZEN.
+  - Baseline copy: `8a5541c05de6861c15b34698f1a46b47f34270c3`
+  - Planned: `400f08dc5a00f5dd8e44208fa7dd1304d7d1604a`
+  - Built (product revision): `7e88fddd23d4414869b941e9399b77e4b3657682`
+  - Acceptance tests: `e00908f30a9255148c595d93948e4f1da50494e2`
+  - Verified (`VERIFICATION.md`): `66c1f31b0dfedbbeaa0822794e0ef107f7a4c66c` (`VERIFICATION_STATUS: PASSED`)
+  - Isolated & normal harness checks: Stages 1-4 passed (Stage 1: 8/8, Stage 2: 12/12, Stage 3: 6/6, Stage 4: 6/6), `claimed stage: 4`.
+  - Suites: 149/149 independent acceptance tests (incl. Playwright desktop & phone dashboard checks) + 2/2 starting-policy cases verified separately + 167/167 Builder tests passed; Stage 1/2/3 import & byte-exact replay, clean `--no-cache` Docker build, offline `--network none` runtime, abrupt-kill durability, 50-request concurrency, and source audit passed.
+  - Ledger coverage: R65-R76 all verified (plus R1-R64 continuity verified).
+  - Simulator (`world_4`, optimized default vs starting, all `world_4.audit` passed):
+    - Checker independent runs: standard seed 1 `103,615,220` vs `266,019,955` (score `61.0`, slowest opt `0.188 s`); max-volume seed 5 `359,003,291` vs `941,282,341` (score `61.9`, slowest opt `0.297 s`).
+    - Builder full 9-quarter suite (mean score `62.0`): standard seeds 1/2/3/7/42 scores `61.0` / `50.1` / `64.2` / `66.3` / `61.7`; interrupted seeds 1/2/3 scores `65.5` / `66.1` / `71.9`; max-volume seed 5 score `61.0` (`367,229,304` vs `941,282,341`).
+  - Known gaps: Checker independently re-ran standard seed 1 and max-volume seed 5 and relied on Builder's audited logs for standard seeds 2, 3, 7, 42 and interrupted seeds 1-3.
