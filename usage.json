@@ -1,0 +1,33 @@
+{
+  "workspace": "C:\\Users\\mario\\dark-factory",
+  "sessions": 5,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 1028,
+      "cache_write": 1489801,
+      "cache_read": 90696678,
+      "output": 529902,
+      "first": "2026-12-19T20:38:26.511Z",
+      "last": "2026-12-20T16:20:31.440Z",
+      "sessions": 2
+    },
+    "claude-sonnet-5-5": {
+      "input": 98,
+      "cache_write": 90102,
+      "cache_read": 3609314,
+      "output": 18503,
+      "first": "2026-12-20T14:23:27.556Z",
+      "last": "2026-12-20T16:23:33.852Z",
+      "sessions": 2
+    },
+    "gpt-6-luna": {
+      "input": 1015025,
+      "cache_write": 0,
+      "cache_read": 99823617,
+      "output": 274637,
+      "first": "2026-12-19T20:38:41.872Z",
+      "last": "2026-12-20T14:20:41.128Z",
+      "sessions": 1
+    }
+  }
+}
