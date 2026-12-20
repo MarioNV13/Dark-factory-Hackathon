@@ -280,11 +280,18 @@ def starting(state, day: int, slots: int) -> list[dict]:
     draft = Draft(state, slots)
     listed = _listed(state, day, Closers(state))
     hopeless: set = set()           # rule 4 only grows harder as the plan grows
+    # A walk step that found nothing finds nothing again until the deployment's upgrades
+    # or the shared groups grow: the slots used only grow, so nothing else can help it.
+    failed: dict[int, tuple] = {}
 
     def walk() -> bool:
         added = False
-        for _, deployment_id, _, pkg, closers in listed:
-            if pkg in draft.moves.get(deployment_id, ()):
+        for index, (_, deployment_id, _, pkg, closers) in enumerate(listed):
+            mine = draft.moves.get(deployment_id, ())
+            if pkg in mine:
+                continue
+            stamp = (len(mine), len(draft.groups))
+            if failed.get(index) == stamp:
                 continue
             full = draft.used >= draft.slots
             if full and pkg[0] not in V.SHARED:
@@ -297,6 +304,8 @@ def starting(state, day: int, slots: int) -> list[dict]:
                     draft.add(deployment_id, single)
                     added = True
                     break
+            else:
+                failed[index] = stamp
         return added
 
     while True:
