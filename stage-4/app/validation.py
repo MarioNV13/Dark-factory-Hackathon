@@ -293,6 +293,20 @@ def as_of(params: dict, low: int, high: int):
     return int(text)
 
 
+def known(params: dict, as_of_day, low: int, high: int):
+    """The `known` query parameter (stage 4): None when absent; only with `as_of`, a day
+    from `as_of` (and `low`) to `high` written as a plain decimal integer."""
+    if "known" not in params:
+        return None
+    text = params["known"]
+    if as_of_day is None:
+        raise Invalid("known needs as_of")
+    floor = max(as_of_day, low)
+    if not (text.isascii() and _DAY_TEXT.fullmatch(text)) or not floor <= int(text) <= high:
+        raise Invalid(f"known must be a day from {floor} to {high}")
+    return int(text)
+
+
 def inside(at, parsed_ranges) -> bool:
     """Whether the version key `at` lies inside any of `parsed_ranges`, a list of
     (introduced key or None, fixed key or None)."""
