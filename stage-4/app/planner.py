@@ -17,13 +17,15 @@ Two policies:
 * `optimized` — the default. Every (deployment, package, version) move gets a value: the
   expected loss (§11, with the advisory's likelihood as the chance of exploitation and the
   5x overdue factor; nothing on days an acceptance covers) over the next `HORIZON` days of
-  the exposures it closes, plus small
-  credits for moving past versions advisories often cover and for freshness, minus the
-  expected loss of any exposure it would open. Each worthwhile move is completed into a
-  bundle that rule 3 allows (mending each broken requirement by moving the required package
-  into range or the requiring one to a newer release). Bundles that take the same slots are
-  pooled across deployments, and pools are bought best value per slot first; bundles whose
-  slots are already taken ride along for free. Slots left over go to the exact rule-4 sweep.
+  the exposures it closes, plus small credits for moving past versions advisories often
+  cover and for freshness, minus the expected loss of any exposure it would open. Each
+  worthwhile move is completed into a bundle that rule 3 allows (mending each broken
+  requirement by moving the required package into range or the requiring one to a newer
+  release). Stage 4: a bundle of a team that seems unable to work, or with a move planned
+  recently and not seen in a scan since (failed, or done and reported late), is discounted
+  (`Reliability`). Bundles that take the same slots are pooled across deployments, and
+  pools are bought best value per slot first; bundles whose slots are already taken ride
+  along for free. Slots left over go to the exact rule-4 sweep.
 
 Neither policy changes what a deployment runs.
 """
@@ -41,6 +43,14 @@ HORIZON = 7                   # days of expected loss that value an upgrade
 PREVENTION = 10.0             # weight of the expected future exposures an upgrade avoids
 FRESHNESS = 0.01              # credit per release skipped, so spare slots keep packages current
 BUNDLE_NODES = 200            # search effort per candidate bundle of the optimized policy
+LATE_WINDOW = 14              # stage 4: days a scan may lag, so days a plan is looked back on
+FAILED_SHARE = 0.1            # assumed share of planned upgrades a team fails to carry out
+SILENT_DONE = 1.0             # odds weight of "carried out, scan still to come" for a silent
+                              # attempt (tuned on world_4; the simulator's own late share is 0.08)
+TEAM_MIN = 2                  # unconfirmed upgrades in a row that suggest a team cannot work
+TEAM_DAYS = 4                 # days such a spell is assumed to last
+TEAM_FACTOR = 0.05            # the value of a move of a team in such a spell
+RETRY_DISCOUNT = 1            # whether to discount moves possibly already carried out
 
 
 def plan(state, day: int, slots: int, policy: str) -> list[dict]:
@@ -422,6 +432,73 @@ class Values:
         return sum(self.table(deployment_id, pkg)[key][0] for pkg, key in moves.items())
 
 
+class Reliability:
+    """How likely a planned upgrade is to be needed and carried out, read only from the
+    plans the service made and the scans it received since (stage 4: teams may fail to
+    carry out an upgrade, a team may be unable to for some days, and a scan may arrive up to
+    14 days late).
+
+    An upgrade carried out on day P is reported from day P + 1 on. A planned upgrade with no
+    scan of its deployment since either failed or was carried out and is reported late; after
+    `k` such attempts the move is taken to be still needed with chance f^k / (f^k + (1 -
+    f^k) * w * share of delays not yet over), `w` weighing "carried out, scan still to come"
+    (`SILENT_DONE`, tuned on world_4: waiting for the scan is cheaper than a wasted slot). A team none of whose recent upgrades shows up in a scan,
+    over at least `TEAM_MIN` of them, is likely unable to work for a few days: its moves are
+    worth `TEAM_FACTOR` of their value until `TEAM_DAYS` days after the first of them."""
+
+    def __init__(self, state, day: int):
+        self.state, self.day = state, day
+        self.attempts: dict[tuple, list] = {}           # (deployment, pkg) -> [(day, key, news)]
+        by_team: dict[str, dict] = {}                     # team -> day -> [tried, confirmed]
+        for planned in range(max(0, day - LATE_WINDOW), day):
+            made = state.plans.get(planned)
+            if not made:
+                continue
+            for upgrade in made["upgrades"]:
+                deployment_id = upgrade["deployment_id"]
+                if deployment_id not in state.deployments:
+                    continue
+                pkg = (upgrade["ecosystem"], upgrade["package"])
+                key = state.key(pkg, upgrade["version"])
+                after = [row for row in state.scans.get(deployment_id, ()) if row[0] > planned]
+                done = any(pkg in row[2] and state.key(pkg, row[2][pkg]) >= key for row in after)
+                self.attempts.setdefault((deployment_id, pkg), []).append(
+                    (planned, key, bool(after)))
+                team = state.deployments[deployment_id]["team_id"]
+                tally = by_team.setdefault(team, {}).setdefault(planned, [0, 0])
+                tally[0] += 1
+                tally[1] += done
+        self.team: dict[str, float] = {}
+        for team, days in by_team.items():
+            tried, first = 0, None
+            for planned in sorted(days, reverse=True):
+                if days[planned][1]:
+                    break
+                tried += days[planned][0]
+                first = planned
+            if first is not None and tried >= TEAM_MIN and day - first < TEAM_DAYS:
+                self.team[team] = TEAM_FACTOR
+
+    def needed(self, deployment_id: str, pkg: tuple, key) -> float:
+        """The chance the move of `pkg` to `key` (or newer) is still needed."""
+        rows = self.attempts.get((deployment_id, pkg))
+        if not rows:
+            return 1.0
+        silent = [planned for planned, tried, news in rows if tried <= key and not news]
+        if not silent:
+            return 1.0
+        failed = FAILED_SHARE ** len(silent)
+        left = max(0.0, 1.0 - (self.day - min(silent) - 1) / LATE_WINDOW)
+        return failed / (failed + (1.0 - failed) * SILENT_DONE * left)
+
+    def factor(self, deployment_id: str, moves: dict) -> float:
+        """The share of a bundle's value worth paying slots for."""
+        value = self.team.get(self.state.deployments[deployment_id]["team_id"], 1.0)
+        if RETRY_DISCOUNT:
+            value *= min(self.needed(deployment_id, pkg, key) for pkg, key in moves.items())
+        return value
+
+
 def _slot_keys(deployment_id: str, moves: dict) -> frozenset:
     """The slots a bundle takes: shared (pkg, key), or a plain upgrade's own."""
     return frozenset((pkg, key) if pkg[0] in V.SHARED else ("plain", deployment_id, pkg, key)
@@ -432,6 +509,7 @@ def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too
     """The default policy; see the module docstring."""
     draft = Draft(state, slots)
     values = Values(state, day)
+    reliable = Reliability(state, day)
 
     # candidate bundles, pooled by the slots they take
     pools: dict[frozenset, dict] = {}       # slot keys -> {deployment: (value, moves)}
@@ -455,7 +533,7 @@ def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too
                     moves = draft.search(deployment_id, [(pkg, key)], budget=BUNDLE_NODES)
                     if moves is None:
                         continue
-                worth = values.of(deployment_id, moves)
+                worth = values.of(deployment_id, moves) * reliable.factor(deployment_id, moves)
                 if worth <= 0:
                     continue
                 members = pools.setdefault(_slot_keys(deployment_id, moves), {})
