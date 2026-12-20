@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import time
 
 from . import validation as V
 from .state import EXPLOITED, OVERDUE, BANDS
@@ -43,6 +44,8 @@ HORIZON = 7                   # days of expected loss that value an upgrade
 PREVENTION = 10.0             # weight of the expected future exposures an upgrade avoids
 FRESHNESS = 0.01              # credit per release skipped, so spare slots keep packages current
 BUNDLE_NODES = 200            # search effort per candidate bundle of the optimized policy
+POOL_KEYS = 4                 # versions of a shared package tried as candidates, best first
+CANDIDATE_SECONDS = 0.4       # time for candidates; deployments most at risk come first
 LATE_WINDOW = 14              # stage 4: days a scan may lag, so days a plan is looked back on
 FAILED_SHARE = 0.1            # assumed share of planned upgrades a team fails to carry out
 SILENT_DONE = 1.0             # odds weight of "carried out, scan still to come" for a silent
@@ -507,6 +510,20 @@ def _slot_keys(deployment_id: str, moves: dict) -> frozenset:
                      for pkg, key in moves.items())
 
 
+def _by_risk(state, day: int) -> list[str]:
+    """Deployments plannable on `day` that run something, the most at risk first: by the
+    weight on `day` of their open exposures not accepted then, then by id."""
+    found = []
+    for deployment_id, deployment in state.deployments.items():
+        if not deployment["packages"] or not state.plannable(deployment_id, day):
+            continue
+        risk = sum(state.weight_of(deployment_id, a, e, day)
+                   for a, e in state.exposures.get(deployment_id, {}).items())
+        found.append((-risk, deployment_id))
+    found.sort()
+    return [deployment_id for _, deployment_id in found]
+
+
 def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
     """The default policy; see the module docstring."""
     draft = Draft(state, slots)
@@ -515,10 +532,11 @@ def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too
 
     # candidate bundles, pooled by the slots they take
     pools: dict[frozenset, dict] = {}       # slot keys -> {deployment: (value, moves)}
-    for deployment_id, deployment in state.deployments.items():
-        if not deployment["packages"] or not state.plannable(deployment_id, day):
-            continue
-        for pkg in deployment["packages"]:
+    started = time.perf_counter()
+    for deployment_id in _by_risk(state, day):
+        if time.perf_counter() - started > CANDIDATE_SECONDS:
+            break                       # stay well inside the spec's time per request
+        for pkg in state.deployments[deployment_id]["packages"]:
             table = values.table(deployment_id, pkg)
             # every closing version of a shared package may pool with other deployments;
             # otherwise the most valuable version that a bundle completes is enough
@@ -527,7 +545,7 @@ def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too
                              (closes or pkg not in values.opened(deployment_id))),
                             reverse=True)
             pooled = pkg[0] in V.SHARED and pkg in values.opened(deployment_id)
-            for _, key in ranked:
+            for _, key in ranked[:POOL_KEYS]:
                 single = {pkg: key}
                 if draft.broken(deployment_id, single) is None:
                     moves = single
