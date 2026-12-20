@@ -371,7 +371,7 @@ def test_R62_invalid_foreign_import_changes_nothing_and_v3_roundtrips(client, po
     require(post(api["ops"], "/deployments/d1/changes", {
         "day": 4, "criticality": 4}), 200)
     before_doc = require(api["ops"].get("/_test/export"), 200).json()
-    assert before_doc["version"] == 3
+    assert before_doc["version"] == 4
     assert before_doc["state"]["min_as_of"] == 0
     tampered = copy.deepcopy(before_doc)
     tampered["checksum"] = "foreign"

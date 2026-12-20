@@ -74,7 +74,7 @@ def test_R66_amendment_range_validation_uses_advisory_ecosystem_and_is_idempoten
                                                                       "severity": 95})
     require(missing_key, 422, "validation_failed")
     bad = post(api["feed"], "/advisories/A1/amendments", {
-        "day": 1, "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}],
+        "day": 1, "ranges": [{"introduced": "1.0.0-1", "fixed": "2.0.0"}],
     })
     require(bad, 422, "validation_failed")
     body = {"day": 1, "severity": 95}
