@@ -117,6 +117,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.acceptances: dict[tuple, list] = {}         # (deployment, advisory) -> [(from, until, seq)]
         self.gen = 0                                     # bumped whenever an exposure changes
         self._rows: dict[tuple, list] = {}               # (day, cutoff, gen) -> open rows
+        self._known: dict[tuple, dict | None] = {}       # (deployment, cutoff) -> live
         self._via: dict[int, tuple] = {}                 # id(running) -> (running, via map)
 
     # ---- derived lookups ------------------------------------------------------------------
@@ -272,9 +273,14 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         """Bring a deployment's exposures `live` up to moment `(day, seq)`: a scan reporting
         `running`, or a change of one advisory."""
         if running is not None:
+            # Only a package whose version changed can open or close an exposure here: an
+            # advisory's own changes are moments of their own.
+            # The first scan after an import checks everything.
+            before = {} if live.pop("fresh", False) else live["running"]
             live["running"] = running
-            check = {a for pkg in running for a in self.adv_by_pkg.get(pkg, ())}
-            check.update(live["held"])
+            check = {a for pkg, text in running.items() if before.get(pkg) != text
+                     for a in self.adv_by_pkg.get(pkg, ())}
+            check.update(a for a, r in live["held"].items() if r["pkg"] not in running)
         else:
             check = (advisory_id,)
         held, current = live["held"], live["running"]
@@ -306,33 +312,46 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 record = dict(record)
                 held[record["advisory_id"]] = record
             made.append(record)
-        return {"running": running, "held": held, "made": made}
+        return {"running": running, "held": held, "made": made, "fresh": True}
 
-    def rebuild(self, deployment_id: str, max_seq: int | None = None,
-                max_day: int | None = None):
+    def rebuild(self, deployment_id: str, max_seq: int | None = None):
         """Work a deployment's exposures out again from its start, moment by moment, with
-        only the moments up to `max_seq` and up to `max_day` when given."""
-        def wanted(day, seq):
-            return seq > 0 and (max_seq is None or seq <= max_seq) and \
-                (max_day is None or day <= max_day)
+        only the moments up to `max_seq` when given."""
+        def wanted(_day, seq):
+            return seq > 0 and (max_seq is None or seq <= max_seq)
 
-        moments = [(day, seq, running, None) for day, seq, running in
+        moments = [(day, seq, running, None, None) for day, seq, running in
                    self.scans.get(deployment_id, ()) if wanted(day, seq)]
         for pkg in self.ran.get(deployment_id, ()):
             for advisory_id in self.adv_by_pkg.get(pkg, ()):
-                moments += [(row[0], row[1], None, advisory_id)
+                moments += [(row[0], row[1], None, advisory_id, pkg)
                             for row in self.revisions[advisory_id] if wanted(row[0], row[1])]
                 gone = self.gone.get(advisory_id)
                 if gone is not None and wanted(*gone):
-                    moments.append((gone[0], gone[1], None, advisory_id))
+                    moments.append((gone[0], gone[1], None, advisory_id, pkg))
         moments.sort(key=lambda m: (m[0], m[1]))
         live = self.fresh_live(deployment_id)
-        for day, seq, running, advisory_id in moments:
+        for day, seq, running, advisory_id, pkg in moments:
             if live is None:
                 if running is None:
                     continue                    # nothing runs before the first scan
                 live = {"running": {}, "held": {}, "made": []}
+            elif running is None and pkg not in live["running"] and \
+                    advisory_id not in live["held"]:
+                continue                        # a change to a package not running then
             self.moment(live, day, seq, running, advisory_id)
+        return live
+
+    def known_live(self, deployment_id: str, cutoff: int):
+        """A deployment's exposures as known up to `cutoff`. Moments up to a cutoff never
+        change once accepted, so the answer keeps; reads filter its records by day."""
+        token = (deployment_id, cutoff)
+        live = self._known.get(token, False)
+        if live is False:
+            live = self.rebuild(deployment_id, cutoff)
+            if len(self._known) >= 4096:
+                self._known.clear()
+            self._known[token] = live
         return live
 
     def sync(self, deployment_id: str) -> None:
@@ -466,7 +485,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         for deployment_id, live in self.live.items():
             if cutoff is not None and any(seq > cutoff and scanned <= day for scanned, seq, _
                                           in self.scans.get(deployment_id, ())):
-                live = self.rebuild(deployment_id, cutoff, day)
+                live = self.known_live(deployment_id, cutoff)
                 if live is None:
                     continue
             if now:

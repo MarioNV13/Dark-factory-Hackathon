@@ -271,6 +271,29 @@ def test_known_hides_late_scans_received_after(api):
     assert pick(rows(api, "as_of=3&known=4", T1), "deployment_id") == [("d3",)]
 
 
+def test_known_reads_keep_after_later_late_scans(api):
+    libz(api)
+    bump(api, 4)
+    assert scan(api, "d1", 2, libz="1.0.0")[0] == 200       # arrives on day 4
+
+    def known_reads(highest):
+        return {(as_of, known): pick(rows(api, f"as_of={as_of}&known={known}"),
+                                     "deployment_id", "opened_day")
+                for known in range(highest + 1) for as_of in range(known + 1)}
+    first = known_reads(4)
+    assert first[(3, 3)] == [("d3", 0)] and first[(3, 4)] == [("d1", 2), ("d3", 0)]
+    bump(api, 9)
+    assert scan(api, "d1", 5, libz="1.1.0")[0] == 200       # arrives on day 9, closes d1
+    assert scan(api, "d2", 3, libz="1.0.0")[0] == 200       # arrives on day 9, opens d2
+    second = known_reads(9)
+    assert {k: v for k, v in second.items() if k[1] <= 4} == first
+    assert second[(6, 8)] == [("d1", 2), ("d3", 0)]
+    assert second[(6, 9)] == [("d2", 3), ("d3", 0)]
+    assert second[(4, 9)] == [("d1", 2), ("d2", 3), ("d3", 0)]
+    api.restart()
+    assert known_reads(9) == second
+
+
 def test_known_with_a_late_scan_that_closes(api):
     libz(api)
     assert scan(api, "d1", 1, libz="1.0.0")[0] == 200
