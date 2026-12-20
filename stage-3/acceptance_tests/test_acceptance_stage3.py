@@ -88,6 +88,31 @@ def test_R54_requires_are_returned_and_found_by_version_equivalence(client, post
     assert exposure["via"] == ["api"]
 
 
+def test_R54_R55_R59_later_release_does_not_change_old_running_or_historical_via(client, post):
+    api = stage2_reset(client)
+    require(rel(post, api["feed"], "wren", "libz", "1.0.0"), 201)
+    require(rel(post, api["feed"], "wren", "libz", "2.0.0"), 201)
+    require(release3(post, api["feed"], "api", "1.0.0"), 201)
+    require(adv(post, api["feed"], "A1", "wren", "libz", None, "2.0.0"), 201)
+    require(scan_ecos(post, api["scanner"], "d1", [
+        ("wren", "api", "1.0.0"), ("wren", "libz", "1.0.0")]), 200)
+    first = require(api["ops"].get("/exposures"), 200).json()["exposures"][0]
+    assert first["via"] == ["libz"]
+    # An equivalent release cannot replace requirements of a version already scanned.
+    duplicate = release3(post, api["feed"], "api", "1.0.0+build",
+                         [requirement("libz", "1.0.0", "2.0.0")], day=1)
+    require(duplicate, 409, "already_released")
+    # A new version may add a dependency, but that does not alter the old running version.
+    require(release3(post, api["feed"], "api", "1.1.0",
+                     [requirement("libz", "1.0.0", "2.0.0")], day=1), 201)
+    assert api["ops"].get("/exposures").json()["exposures"][0]["via"] == ["libz"]
+    assert api["ops"].get("/exposures?as_of=0").json()["exposures"][0]["via"] == ["libz"]
+    require(scan_ecos(post, api["scanner"], "d1", [
+        ("wren", "api", "1.1.0"), ("wren", "libz", "1.0.0")], day=1), 200)
+    assert api["ops"].get("/exposures").json()["exposures"][0]["via"] == ["api"]
+    assert api["ops"].get("/exposures?as_of=0").json()["exposures"][0]["via"] == ["libz"]
+
+
 def test_R55_via_diamond_multiple_roots_cycles_and_cross_ecosystem_isolation(client, post):
     api = stage2_reset(client)
     # A diamond reaches libz once from root. worker is a second top-level root.
