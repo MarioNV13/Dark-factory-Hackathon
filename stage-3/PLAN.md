@@ -92,8 +92,8 @@ Stage 3 introduces inter-package requirements where upgrading a vulnerable packa
 | U1 | Requirements model, `via`, Rule 3 checker, day-versioned history, v3 export + v1/v2 import (`app/validation.py`, `app/state.py`). | R53, R54, R55, R56, R58, R59, R60, R61, R62 | Unit tests for `requires` validation, version-equivalent `needs()`, `via_map()` (cycles/diamonds/cross-eco), `broken()` Rule 3 checker, sparse history queries across days, and v1/v2/v3 export/import round-trips. |
 | U2 | HTTP API extensions (`app/engine.py`): `POST /releases` `requires` (and `POST /yanks` rejecting it), `GET /exposures` `via` & `as_of`, `GET /summary` `as_of`, `GET /deployments/{id}` `as_of`, `POST /_test/import` v1/v2/v3 with `min_as_of`. | R52?R55, R58?R62 | Integration tests passing all Stage 1 & Stage 2 regressions plus new Stage 3 API tests including frozen Stage 2 fixture (`stage2-export-fixture.json`) import, byte-exact replays, and `as_of` floor enforcement. |
 | U3 | Stage 3 planning engine (`app/planner.py`): exact Stage 3 `starting` policy + bundle-aware, shared-slot-aggregating `optimized` policy with exact Rule 4 completion sweep. | R56, R57, R64 | Unit tests for multi-package co-upgrades, spec 3-slot vs 2-slot example, multi-hop chains, shared-slot co-upgrade bundles, exact starting policy walk/fallback order, and Rule 3/4 invariants. |
-| U4 | Comprehensive Builder test suite (`tests/test_stage3.py` + regression checks on `tests/test_service.py` & `tests/test_stage2.py`). | R52?R64 | `pytest` green across all Stage 1, Stage 2, and Stage 3 Builder tests. |
-| U5 | Docker build, `RUN.md` update, official normal-mode Stage 3 harness check, `world_3.py` benchmark (default vs `EXPOSURE_POLICY=starting` on seeds `1, 2, 3, 7, 42` + max-volume seed `5`), abrupt-kill durability & 50-request concurrency checks. | R52?R64 | Official normal check claims stage 3; `world_3.audit` passes all 6 runs with optimized strongly beating starting and worst request `< 1.0 s`; durability/concurrency verified; all containers cleaned up. |
+| U4 | Comprehensive Builder test suite (`tests/test_stage3.py` + regression checks on `tests/test_service.py` & `tests/test_stage2.py`). | R52-R64 | `pytest` green across all Stage 1, Stage 2, and Stage 3 Builder tests. |
+| U5 | Docker build, `RUN.md` update, official normal-mode Stage 3 harness check, `world_3.py` benchmark (default vs `EXPOSURE_POLICY=starting` on seeds `1, 2, 3, 7, 42` + max-volume seed `5`), abrupt-kill durability & 50-request concurrency checks. | R52-R64 | Official normal check claims stage 3; `world_3.audit` passes all 6 runs with optimized strongly beating starting and worst request `< 1.0 s`; durability/concurrency verified; all containers cleaned up. |
 
 ---
 
@@ -111,4 +111,12 @@ No seat edits another seat's files. `stage-1/` and `stage-2/` are **FROZEN** and
 
 - **Stage 1**: VERIFIED AND FROZEN (`d2994320126d135eaed9de7025eaa7df56e884cf` product, `2d885711078cc9c76e306ee39c9f3e3780670ca2` verification, `8dd14d9` status frozen).
 - **Stage 2**: VERIFIED AND FROZEN (`f487b69a4d707f9e82456f6071e1ba116b54139c` product, `a25836da17a9dc4ab1752a72be8961bfa1481dcb` verification, `7ecd55d` status frozen).
-- **Stage 3**: PLANNED. Frozen `stage-2` baseline copied to `stage-3/` at `278ad0475c79f6861dc38c45a52913aaa826d881`. Frozen Stage 2 export fixture generated at `C:\Users\mario\band-work\checks\stage2-export-fixture.json`. Handing off U1?U5 to Builder and independent Stage 3 acceptance test authoring to Checker in parallel.
+- **Stage 3**: VERIFIED AND FROZEN.
+  - Baseline copy: `278ad0475c79f6861dc38c45a52913aaa826d881`
+  - Planned: `e4258b05e4b6cd5178f6336539aaa57ca0f9aa7d`
+  - Built (product revision): `e70c3065285af2a045f36a4c350027b5fa05cd7b`
+  - Verified (`VERIFICATION.md`): `2b40340ba6ed018681293ed548db7826d4721cc3` (`VERIFICATION_STATUS: PASSED`)
+  - Isolated & normal harness checks: Stage 1, Stage 2, and Stage 3 (6/6) passed, `claimed stage: 3`.
+  - Suites: 119/119 independent acceptance tests (+ 1 starting-policy case verified separately) + 136/136 Builder tests passed; Stage 1/2 import & byte-exact replay, clean no-cache Docker build, offline runtime, browser dashboard checks, abrupt-kill durability, 50-request concurrency, and source audit passed.
+  - Ledger coverage: R52-R64 all verified.
+  - Simulator (`world_3`, optimized default vs starting): mean score 62.5 across seeds 1, 2, 3, 7, 42 (losses 86,991,061 / 86,086,314 / 56,971,968 / 71,606,928 / 129,809,059 vs 226,395,759 / 188,795,925 / 152,185,874 / 234,418,135 / 363,401,885); max-volume seed 5 score 60.7 (318,269,527 vs 809,547,437); worst request 0.8102 s.
