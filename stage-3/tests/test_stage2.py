@@ -68,7 +68,8 @@ def advise(api, advisory_id, eco, package, fixed, introduced=None, day=0, severi
 def test_records_carry_ecosystems_and_spellings(api):
     status, body = api.post("/releases", {"package": "libz", "version": "1.0.0", "day": 0}, FEED)
     assert (status, body) == (201, {"release": {"ecosystem": "plain", "package": "libz",
-                                                "version": "1.0.0", "day": 0}})
+                                                "version": "1.0.0", "day": 0,
+                                                "requires": []}})
     assert release(api, "heron", "libz", "2.0")[0] == 201
     assert release(api, "heron", "libz", "2.0.0")[1]["error"]["code"] == "already_released"
     assert release(api, "pip", "libz", "1.0")[0] == 422

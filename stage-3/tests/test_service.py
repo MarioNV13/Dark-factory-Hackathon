@@ -140,7 +140,7 @@ def test_exposure_lifecycle(api):
     status, listed = api.get("/exposures", OPS)
     assert status == 200 and listed["has_more"] is False
     assert listed["exposures"] == [{"deployment_id": "d1", "advisory_id": "A1",
-                                    "ecosystem": "plain", "package": "libz", "version": "1.0.0", "opened_day": 0,
+                                    "ecosystem": "plain", "package": "libz", "version": "1.0.0", "via": ["libz"], "opened_day": 0,
                                     "fix_by": 30, "exploited": False, "overdue": False}]
     # another vulnerable version keeps the exposure, with its days
     assert scan(api, "d1", 3, libz="1.1.0")[0] == 200
