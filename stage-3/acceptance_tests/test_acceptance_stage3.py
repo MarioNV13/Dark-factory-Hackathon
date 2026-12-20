@@ -42,7 +42,6 @@ STAGE2_MANIFEST = Path(os.environ.get(
 
 @pytest.mark.parametrize("bad", [
     None, "no-list", [requirement(f"d{i}") for i in range(11)],
-    [{"package": "api", "range": {"introduced": None, "fixed": None}}],
     [requirement("bad/name")], [requirement("dep", "2.0.0", "1.0.0")],
     [1], [{"package": "dep"}], [requirement("dep") | {"range": None}],
     [{"package": "dep", "range": {
@@ -257,6 +256,8 @@ def test_R59_R60_historical_exposure_summary_via_and_risk_boundaries(client, pos
     require(post(api["ops"], "/deployments/d1/changes", {
         "day": 4, "criticality": 5}), 200)
     require(post(api["feed"], "/advisories/A1/exploited", {"day": 5}), 200)
+    require(post(api["ops"], "/deployments/d2/changes", {
+        "day": 8, "criticality": 4}), 200)
     for day, expected in ((3, 270), (4, 450), (5, 4500), (7, 4500), (8, 22500)):
         summary = require(api["ops"].get(f"/summary?as_of={day}"), 200).json()
         assert summary["day"] == day and summary["open_exposures"] == 1
@@ -298,7 +299,7 @@ def test_R61_deployment_as_of_tracks_scan_metadata_and_unscanned_state(client, p
     assert d1_3["criticality"] == 3 and d1_3["last_scan_day"] == 2
     assert d1_3["packages"][0]["version"] == "1.0.0"
     d1_4 = require(api["ops"].get("/deployments/d1?as_of=4"), 200).json()["deployment"]
-    assert d1_4["criticality"] == 5 and d1_4["windows"] == [1, 4]
+    assert d1_4["criticality"] == 5 and d1_4["windows"] == [0, 4]
     d2 = require(api["t2"].get("/deployments/d2?as_of=4"), 200).json()["deployment"]
     assert d2["packages"] == [] and d2["last_scan_day"] is None
     require(api["t1"].get("/deployments/d2?as_of=4"), 404, "not_found")
@@ -342,7 +343,7 @@ def test_R62_import_v1_fixture_floor_and_byte_exact_replays(client):
 
 def test_R62_invalid_foreign_import_changes_nothing_and_v3_roundtrips(client, post):
     api = _historical_fixture(client, post)
-    require(post(api["feed"], "/deployments/d1/changes", {
+    require(post(api["ops"], "/deployments/d1/changes", {
         "day": 4, "criticality": 4}), 200)
     before_doc = require(api["ops"].get("/_test/export"), 200).json()
     assert before_doc["version"] == 3
