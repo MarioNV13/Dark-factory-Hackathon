@@ -479,12 +479,14 @@ class Reliability:
             if first is not None and tried >= TEAM_MIN and day - first < TEAM_DAYS:
                 self.team[team] = TEAM_FACTOR
 
-    def needed(self, deployment_id: str, pkg: tuple, key) -> float:
-        """The chance the move of `pkg` to `key` (or newer) is still needed."""
+    def needed(self, deployment_id: str, pkg: tuple, _key=None) -> float:
+        """The chance a move of `pkg` is still needed: an earlier move of it that may have
+        been carried out already took the value, and a move to an older version than one
+        carried out would not be carried out at all."""
         rows = self.attempts.get((deployment_id, pkg))
         if not rows:
             return 1.0
-        silent = [planned for planned, tried, news in rows if tried <= key and not news]
+        silent = [planned for planned, _, news in rows if not news]
         if not silent:
             return 1.0
         failed = FAILED_SHARE ** len(silent)
