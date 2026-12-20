@@ -465,14 +465,55 @@ def test_state_survives_restart_export_and_import(api, tmp_path):
     assert reads(other) == before
 
 
+def same_as_rebuilt(state):
+    """Every deployment's live exposures (in order) and view equal a rebuild from scratch."""
+    def shown(x):
+        return None if x is None else (
+            [(r["advisory_id"], r["opened_day"], r["closed"]) for r in x["made"]],
+            [(a, r["opened_day"]) for a, r in x["held"].items()], x["running"])
+    for deployment_id in state.deployments:
+        assert shown(state.live.get(deployment_id)) == shown(state.rebuild(deployment_id))
+
+
 def test_incremental_and_rebuilt_exposures_agree(api):
     history(api)
     state = api.service.state
+    same_as_rebuilt(state)
     for deployment_id in state.deployments:
-        live, again = state.live.get(deployment_id), state.rebuild(deployment_id)
-        shown = (lambda x: None if x is None else sorted(
-            (r["advisory_id"], r["opened_day"], r["closed"]) for r in x["made"]))
-        assert shown(live) == shown(again)
+        kept = list((state.exposures.get(deployment_id) or {}).items())
+        state.sync(deployment_id)                 # worked out in full again
+        assert kept == list((state.exposures.get(deployment_id) or {}).items())
+
+
+def test_late_scans_resume_like_a_rebuild(api):
+    libz(api)
+    assert release(api, "libq", "2.0.0")[0] == 201
+    assert release(api, "libq", "2.1.0")[0] == 201
+    assert advise(api, "Q1", "libq", "2.1.0")[0] == 201
+    assert scan(api, "d1", 1, libz="1.0.0", libq="2.0.0")[0] == 200
+    assert scan(api, "d1", 3, libz="1.1.0", libq="2.0.0")[0] == 200
+    assert api.post("/advisories/A1/amendments", {"day": 4, "ranges": [
+        {"introduced": None, "fixed": "1.2.0"}]}, FEED)[0] == 200
+    assert scan(api, "d1", 6, libz="1.2.0", libq="2.1.0")[0] == 200
+    assert advise(api, "A3", "libz", "1.2.0", day=7)[0] == 201
+    assert api.post("/advisories/Q1/withdrawal", {"day": 8}, FEED)[0] == 200
+    bump(api, 9)
+    state = api.service.state
+    for late, running in ((2, {"libz": "1.0.0", "libq": "2.1.0"}),     # between scans
+                          (5, {"libz": "1.0.0"}),                       # drops libq
+                          (4, {"libz": "1.1.0", "libq": "2.0.0"}),      # amendment day
+                          (8, {"libz": "1.0.0", "libq": "2.0.0"}),      # after the last scan
+                          (6, {"libz": "1.0.0", "libq": "2.0.0"})):     # same day as a scan
+        assert scan(api, "d1", late, **running)[0] == 200
+        same_as_rebuilt(state)
+        kept = list(state.exposures.get("d1", {}).items())
+        state.sync("d1")
+        assert kept == list(state.exposures.get("d1", {}).items())
+    shown = pick(rows(api, "as_of=6"), "deployment_id", "advisory_id", "opened_day")
+    assert ("d1", "A1", 6) in shown
+    before = {d: rows(api, f"as_of={d}") for d in range(10)}
+    api.restart()
+    assert {d: rows(api, f"as_of={d}") for d in range(10)} == before
 
 
 def imported(tmp_path, name):

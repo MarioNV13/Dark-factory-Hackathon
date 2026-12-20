@@ -31,8 +31,14 @@ LATE_DAYS = 14                                       # stage 4: how much lower a
 
 
 def fix_by(opened_day: int, severity: int) -> int:
-    """The fix-by day of an exposure opened on `opened_day` (spec §9)."""
-    return opened_day + next(days for floor, days in BANDS if severity >= floor)
+    """The fix-by day of an exposure opened on `opened_day` (spec §9, the BANDS)."""
+    if severity >= 90:
+        return opened_day + 7
+    if severity >= 70:
+        return opened_day + 30
+    if severity >= 40:
+        return opened_day + 90
+    return opened_day + 180
 
 
 def weight(criticality: int, severity: int, exploited_day, day: int, due: int) -> int:
@@ -269,9 +275,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return None
 
     def moment(self, live: dict, day: int, seq: int, running: dict | None = None,  # pylint: disable=too-many-arguments,too-many-positional-arguments
-               advisory_id: str | None = None) -> None:
+               advisory_id: str | None = None):
         """Bring a deployment's exposures `live` up to moment `(day, seq)`: a scan reporting
-        `running`, or a change of one advisory."""
+        `running`, or a change of one advisory. Returns the advisories it looked at: no
+        other exposure of the deployment changed."""
         if running is not None:
             # Only a package whose version changed can open or close an exposure here: an
             # advisory's own changes are moments of their own.
@@ -299,6 +306,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 record = _record(changed, pkg, day)
                 held[changed] = record
                 live["made"].append(record)
+        return check
 
     def fresh_live(self, deployment_id: str):
         """A deployment's exposures as an import left them, or None (it ran nothing)."""
@@ -342,6 +350,41 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self.moment(live, day, seq, running, advisory_id)
         return live
 
+    def resume(self, deployment_id: str, day: int, seq: int):
+        """`rebuild(deployment_id)` after a late scan accepted at `(day, seq)`, worked out
+        from the moment before it: every other moment up to `day` came before it, so the
+        exposures then are the records opened by `day`, open again if they closed after it,
+        over the deployment's previous scan; only the scan and later days are replayed."""
+        live = self.live.get(deployment_id)
+        scans = self.scans[deployment_id]
+        index = bisect.bisect_left(scans, (day, seq), key=lambda row: (row[0], row[1]))
+        if live is None or index == 0 or scans[index - 1][1] == 0:
+            return self.rebuild(deployment_id)
+        made, held = [], {}
+        for record in live["made"]:
+            if record["opened_day"] > day:
+                continue
+            if record["closed"] is None or record["closed"] > day:
+                record = dict(record, closed=None)
+                held[record["advisory_id"]] = record
+            made.append(record)
+        moments = [(d, s, running, None, None) for d, s, running in scans[index:]]
+        for pkg in self.ran.get(deployment_id, ()):
+            for advisory_id in self.adv_by_pkg.get(pkg, ()):
+                moments += [(row[0], row[1], None, advisory_id, pkg)
+                            for row in self.revisions[advisory_id] if row[0] > day]
+                gone = self.gone.get(advisory_id)
+                if gone is not None and gone[0] > day:
+                    moments.append((gone[0], gone[1], None, advisory_id, pkg))
+        moments.sort(key=lambda m: (m[0], m[1]))
+        live = {"running": scans[index - 1][2], "held": held, "made": made}
+        for d, s, running, advisory_id, pkg in moments:
+            if running is None and pkg not in live["running"] and \
+                    advisory_id not in live["held"]:
+                continue
+            self.moment(live, d, s, running, advisory_id)
+        return live
+
     def known_live(self, deployment_id: str, cutoff: int):
         """A deployment's exposures as known up to `cutoff`. Moments up to a cutoff never
         change once accepted, so the answer keeps; reads filter its records by day."""
@@ -354,9 +397,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             self._known[token] = live
         return live
 
-    def sync(self, deployment_id: str) -> None:
+    def sync(self, deployment_id: str, changed=None) -> None:
         """Make the deployment's current record (what it runs, its last scan day, its open
-        exposures) follow its live exposures."""
+        exposures) follow its live exposures; only the exposures to `changed` advisories
+        when given (the others did not change)."""
         record = self.deployments[deployment_id]
         live = self.live.get(deployment_id)
         running = live["running"] if live is not None else {}
@@ -367,9 +411,21 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             for pkg in running:
                 self.runners.setdefault(pkg, set()).add(deployment_id)
         scans = self.scans.get(deployment_id)
-        record["last_scan_day"] = max(row[0] for row in scans) if scans else None
+        record["last_scan_day"] = scans[-1][0] if scans else None     # sorted by day
         if live is None or not live["held"]:
             self.exposures.pop(deployment_id, None)
+            return
+        view = self.exposures.get(deployment_id)
+        if changed is not None and view is not None:
+            held = live["held"]
+            for a in changed:
+                r = held.get(a)
+                if r is None:
+                    view.pop(a, None)
+                else:
+                    view[a] = {"pkg": r["pkg"], "version": running[r["pkg"]],
+                               "opened_day": r["opened_day"],
+                               "fix_by": fix_by(r["opened_day"], self.advisories[a]["severity"])}
             return
         self.exposures[deployment_id] = {
             a: {"pkg": r["pkg"], "version": running[r["pkg"]], "opened_day": r["opened_day"],
@@ -383,14 +439,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                       key=lambda row: (row[0], row[1]))
         self.ran.setdefault(deployment_id, set()).update(running)
         if late:
-            self.live[deployment_id] = self.rebuild(deployment_id)
+            self.live[deployment_id] = self.resume(deployment_id, day, seq)
+            changed = None
         else:
             live = self.live.get(deployment_id)
             if live is None:
                 live = self.live[deployment_id] = {"running": {}, "held": {}, "made": []}
-            self.moment(live, day, seq, running)
+            changed = self.moment(live, day, seq, running)
         self.gen += 1
-        self.sync(deployment_id)
+        self.sync(deployment_id, changed)
 
     def retell(self, advisory_id: str, day: int, seq: int) -> None:
         """An advisory changed at `(day, seq)`: every deployment running its package now."""
@@ -399,7 +456,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self._cover.pop(pkg, None)
         for deployment_id in sorted(self.runners.get(pkg, ())):
             self.moment(self.live[deployment_id], day, seq, advisory_id=advisory_id)
-            self.sync(deployment_id)
+            self.sync(deployment_id, (advisory_id,))
         self.gen += 1
 
     def add_advisory(self, record: dict, seq: int) -> None:
