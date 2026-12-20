@@ -1,23 +1,26 @@
-"""Patch planning (spec §1 rules 3 and 4, §10, §14; stage 2 "Plans", yanks and freezes).
+"""Patch planning (spec §1 rules 3 and 4, §10, §14; stage 2 "Plans", yanks and freezes;
+stage 3 requirements).
 
 Slots: each `plain` upgrade takes a slot of its own; the upgrades of one `wren`, `heron` or
 `crane` package to the same version take one slot together, on any number of deployments.
 Rule 3 allows only deployments in their windows and not frozen on the plan's day, only
-packages they run, and only released, not yanked versions newer than the running one.
+packages they run, only released, not yanked versions newer than the running one, and (stage
+3) only sets of upgrades of a deployment after which every requirement of or on an upgraded
+package holds. Rule 4: slots may stay unused only when no set of upgrades of one deployment,
+which rule 3 allows to join the plan, would close an open exposure.
 
 Two policies:
 
-* `starting` — the stage-2 starting policy, verbatim, kept for comparison.
-* `optimized` — the default. Every (deployment, package) gets a value for each version it
-  may move to: the expected loss (§11, with the advisory's likelihood as the chance of
-  exploitation and the 5x overdue factor) over the next `HORIZON` days of the exposures that
-  version closes, plus small credits for moving to a version past advisories rarely cover and
-  for freshness, minus the expected loss of any exposure it would open. A version that closes
-  nothing is only considered when it opens nothing. Upgrades are bought slot by slot, best
-  value per slot first: a `plain` upgrade is one deployment, a shared slot is every plannable
-  deployment that gains from moving that package to that version. Any slot left over goes to
-  the remaining upgrades that close an exposure, joining a chosen shared slot where one
-  closes it, so rule 4 always holds.
+* `starting` — the stage-3 starting policy, verbatim, kept for comparison.
+* `optimized` — the default. Every (deployment, package, version) move gets a value: the
+  expected loss (§11, with the advisory's likelihood as the chance of exploitation and the
+  5x overdue factor) over the next `HORIZON` days of the exposures it closes, plus small
+  credits for moving past versions advisories often cover and for freshness, minus the
+  expected loss of any exposure it would open. Each worthwhile move is completed into a
+  bundle that rule 3 allows (mending each broken requirement by moving the required package
+  into range or the requiring one to a newer release). Bundles that take the same slots are
+  pooled across deployments, and pools are bought best value per slot first; bundles whose
+  slots are already taken ride along for free. Slots left over go to the exact rule-4 sweep.
 
 Neither policy changes what a deployment runs.
 """
@@ -34,6 +37,7 @@ EXPLOIT_MEAN_DAYS = 10.0      # assumed mean delay from publication to exploitat
 HORIZON = 7                   # days of expected loss that value an upgrade
 PREVENTION = 10.0             # weight of the expected future exposures an upgrade avoids
 FRESHNESS = 0.01              # credit per release skipped, so spare slots keep packages current
+BUNDLE_NODES = 200            # search effort per candidate bundle of the optimized policy
 
 
 def plan(state, day: int, slots: int, policy: str) -> list[dict]:
@@ -45,62 +49,251 @@ def plan(state, day: int, slots: int, policy: str) -> list[dict]:
     return optimized(state, day, slots)
 
 
-def _upgrade(deployment_id: str, pkg: tuple, text: str) -> dict:
-    return {"deployment_id": deployment_id, "ecosystem": pkg[0], "package": pkg[1],
-            "version": text}
+def _inside(at, bounds) -> bool:
+    low, high = bounds
+    return (low is None or at >= low) and (high is None or at < high)
 
 
-class Slots:
-    """Slot accounting for one plan."""
+class Draft:
+    """A plan being built, with rule 3 as stage 3 states it."""
 
-    def __init__(self, slots: int):
-        self.slots, self.used, self.groups = slots, 0, set()
+    def __init__(self, state, slots: int):
+        self.state, self.slots = state, slots
+        self.used = 0
+        self.groups: set = set()            # shared (pkg, key) slots taken
+        self.moves: dict[str, dict] = {}    # deployment -> {pkg: key}
+        self.chosen: list[dict] = []        # the upgrades, in the order added
+        self._run: dict[str, dict] = {}     # deployment -> {pkg: running key}
+        self._rev: dict[str, dict] = {}     # deployment -> {pkg: [(holder, range)]}
+        self._newer: dict[tuple, list] = {}  # (pkg, running key) -> newer (key, text)
 
-    def cost(self, pkg: tuple, key) -> int:
-        """Slots an upgrade of `pkg` to the version `key` would add."""
-        if pkg[0] not in V.SHARED:
-            return 1
-        return 0 if (pkg, key) in self.groups else 1
+    # ---- the fleet ------------------------------------------------------------------------
 
-    def fits(self, pkg: tuple, key) -> bool:
-        """Whether the upgrade still fits in the plan."""
-        return self.used + self.cost(pkg, key) <= self.slots
+    def running(self, deployment_id: str) -> dict:
+        """{pkg: version key} the deployment runs."""
+        found = self._run.get(deployment_id)
+        if found is None:
+            state = self.state
+            found = {pkg: state.key(pkg, text)
+                     for pkg, text in state.deployments[deployment_id]["packages"].items()}
+            self._run[deployment_id] = found
+        return found
 
-    def take(self, pkg: tuple, key) -> None:
-        """Count the upgrade."""
-        self.used += self.cost(pkg, key)
-        if pkg[0] in V.SHARED:
-            self.groups.add((pkg, key))
+    def required_by(self, deployment_id: str) -> dict:
+        """{pkg: [(package that requires it as it runs now, range)]}."""
+        found = self._rev.get(deployment_id)
+        if found is None:
+            found = {}
+            for pkg, key in self.running(deployment_id).items():
+                for dep, bounds in self.state.needs(pkg, key):
+                    found.setdefault(dep, []).append((pkg, bounds))
+            self._rev[deployment_id] = found
+        return found
+
+    def newer(self, deployment_id: str, pkg: tuple) -> list:
+        """(key, text) the deployment may move `pkg` to: not yet upgraded in the plan, run,
+        released, not yanked and newer than what runs."""
+        if pkg in self.moves.get(deployment_id, ()):
+            return []
+        running = self.running(deployment_id).get(pkg)
+        if running is None:
+            return []
+        found = self._newer.get((pkg, running))
+        if found is None:
+            found = self.state.newer(pkg, running)
+            self._newer[(pkg, running)] = found
+        return found
+
+    # ---- rules 3 and 4 --------------------------------------------------------------------
+
+    def broken(self, deployment_id: str, extra: dict):
+        """The first requirement that does not hold once the deployment's upgrades in the
+        plan and `extra` ({pkg: key}) are carried out together, among those of or on a moved
+        package, as (holder, required package, range); or None."""
+        moves = {**self.moves.get(deployment_id, {}), **extra}
+        running = self.running(deployment_id)
+        needs = self.state.needs
+        for pkg, key in moves.items():
+            for dep, bounds in needs(pkg, key):
+                at = moves.get(dep)
+                if at is None:
+                    at = running.get(dep)
+                if at is None or not _inside(at, bounds):
+                    return pkg, dep, bounds
+        holders = self.required_by(deployment_id)
+        for dep, key in moves.items():
+            for pkg, bounds in holders.get(dep, ()):
+                if pkg not in moves and not _inside(key, bounds):
+                    return pkg, dep, bounds
+        return None
+
+    def cost(self, extra: dict) -> int:
+        """Slots `extra` ({pkg: key}, one deployment) would add to the plan."""
+        added = 0
+        for pkg, key in extra.items():
+            if pkg[0] not in V.SHARED or (pkg, key) not in self.groups:
+                added += 1
+        return added
+
+    def fits(self, extra: dict) -> bool:
+        """Whether `extra` still fits in the plan's slots."""
+        return self.used + self.cost(extra) <= self.slots
+
+    def search(self, deployment_id: str, seeds, limit: int | None = None,
+               budget: int | None = None):
+        """A set of upgrades of the deployment ({pkg: key}) that moves one of `seeds`
+        [(pkg, key)] and that rule 3 lets join the plan within its slots, or None. A broken
+        requirement is mended by moving the required package into its range or the
+        requiring one to a newer release, each package at most once: every such set
+        contains a set this search reaches, so it is exact. `limit` bounds the set's size;
+        `budget` bounds the effort (then None may be inexact)."""
+        seen: set = set()
+        nodes = [0]
+
+        def step(chosen: dict):
+            marker = frozenset(chosen.items())
+            if marker in seen:
+                return None
+            seen.add(marker)
+            nodes[0] += 1
+            if budget is not None and nodes[0] > budget:
+                return None
+            if not self.fits(chosen):
+                return None
+            problem = self.broken(deployment_id, chosen)
+            if problem is None:
+                return chosen
+            if limit is not None and len(chosen) >= limit:
+                return None
+            holder, dep, bounds = problem
+            options = []
+            if dep not in chosen:
+                options += [(dep, key) for key, _ in self.newer(deployment_id, dep)
+                            if _inside(key, bounds)]
+            if holder not in chosen:
+                options += [(holder, key) for key, _ in self.newer(deployment_id, holder)]
+            for pkg, key in options:
+                found = step({**chosen, pkg: key})
+                if found is not None:
+                    return found
+            return None
+
+        for pkg, key in seeds:
+            if pkg in self.moves.get(deployment_id, ()) or not self.fits({pkg: key}):
+                continue
+            found = step({pkg: key})
+            if found is not None:
+                return found
+        return None
+
+    def smallest(self, deployment_id: str, seeds):
+        """A set as `search` finds, with the fewest upgrades; on a tie, the earliest seed."""
+        some = self.search(deployment_id, seeds)
+        if some is None or len(some) == 1:
+            return some
+        for limit in range(1, len(some) + 1):
+            for seed in seeds:
+                found = self.search(deployment_id, [seed], limit=limit)
+                if found is not None:
+                    return found
+        return None
+
+    # ---- building -------------------------------------------------------------------------
+
+    def text(self, pkg: tuple, key) -> str:
+        """The version as it was released."""
+        return self.state.releases[pkg][key][0]
+
+    def add(self, deployment_id: str, extra: dict) -> None:
+        """Put the upgrades `extra` ({pkg: key}) of the deployment on the plan."""
+        self.used += self.cost(extra)
+        mine = self.moves.setdefault(deployment_id, {})
+        for pkg, key in sorted(extra.items()):
+            if pkg[0] in V.SHARED:
+                self.groups.add((pkg, key))
+            mine[pkg] = key
+            self.chosen.append({"deployment_id": deployment_id, "ecosystem": pkg[0],
+                                "package": pkg[1], "version": self.text(pkg, key)})
 
 
-# ---- the starting policy ----------------------------------------------------------------
+class Closers:
+    """(key, text) of released, not yanked versions newer than a running one outside an
+    advisory's ranges, oldest first; the versions newer than each running one are worked
+    out once per plan."""
 
-def starting(state, day: int, slots: int) -> list[dict]:
-    """Stage 2's starting policy: §14 with ecosystems, shared slots, freezes and yanks; the
-    walk goes on to the end of the list."""
+    def __init__(self, state):
+        self.state = state
+        self._newer: dict[tuple, list] = {}
+
+    def __call__(self, pkg: tuple, running: str, advisory_id: str) -> list:
+        state = self.state
+        place = (pkg, state.key(pkg, running))
+        rows = self._newer.get(place)
+        if rows is None:
+            rows = [(key, text, state.cover(pkg, key)) for key, text in state.newer(*place)]
+            self._newer[place] = rows
+        return [(key, text) for key, text, covered in rows if advisory_id not in covered]
+
+
+def _listed(state, day: int, closing: Closers) -> list:
+    """§14's list: open exposures on deployments plannable on `day` that some newer release
+    would close, by weight on `day` (highest first), then deployment, then advisory."""
     listed = []
     for deployment_id, held in state.exposures.items():
         if not held or not state.plannable(deployment_id, day):
             continue
         for advisory_id, exposure in held.items():
-            pkg = exposure["pkg"]
-            closers = [row for row in state.newer(pkg, state.key(pkg, exposure["version"]))
-                       if advisory_id not in state.cover(pkg, row[0])]
+            closers = closing(exposure["pkg"], exposure["version"], advisory_id)
             if closers:
                 listed.append((-state.weight_of(deployment_id, advisory_id, exposure, day),
-                               deployment_id, advisory_id, pkg, closers))
+                               deployment_id, advisory_id, exposure["pkg"], closers))
     listed.sort(key=lambda row: row[:3])
-    upgrades, done, count = [], set(), Slots(slots)
-    for _, deployment_id, _, pkg, closers in listed:
-        if (deployment_id, pkg) in done:
-            continue
-        for key, text in closers:
-            if count.fits(pkg, key):
-                count.take(pkg, key)
-                done.add((deployment_id, pkg))
-                upgrades.append(_upgrade(deployment_id, pkg, text))
+    return listed
+
+
+# ---- the starting policy ----------------------------------------------------------------
+
+def starting(state, day: int, slots: int) -> list[dict]:
+    """The stage-3 starting policy: §14 walks where an upgrade is added only when rule 3
+    allows it, to the oldest closing version rule 3 allows, walking again while a walk adds
+    one; then the fewest upgrades of one deployment that close the first exposure on the
+    list such a set closes, and walk again; stop when there is none."""
+    draft = Draft(state, slots)
+    listed = _listed(state, day, Closers(state))
+    hopeless: set = set()           # rule 4 only grows harder as the plan grows
+
+    def walk() -> bool:
+        added = False
+        for _, deployment_id, _, pkg, closers in listed:
+            if pkg in draft.moves.get(deployment_id, ()):
+                continue
+            full = draft.used >= draft.slots
+            if full and pkg[0] not in V.SHARED:
+                continue
+            for key, _ in closers:
+                if full and (pkg, key) not in draft.groups:
+                    continue
+                single = {pkg: key}
+                if draft.fits(single) and draft.broken(deployment_id, single) is None:
+                    draft.add(deployment_id, single)
+                    added = True
+                    break
+        return added
+
+    while True:
+        while walk():
+            pass
+        for _, deployment_id, advisory_id, pkg, closers in listed:
+            if (deployment_id, advisory_id) in hopeless or \
+                    pkg in draft.moves.get(deployment_id, ()):
+                continue
+            found = draft.smallest(deployment_id, [(pkg, key) for key, _ in closers])
+            if found is not None:
+                draft.add(deployment_id, found)
                 break
-    return upgrades
+            hopeless.add((deployment_id, advisory_id))
+        else:
+            return draft.chosen
 
 
 # ---- the optimized policy ---------------------------------------------------------------
@@ -137,115 +330,214 @@ def _covered_share(state, pkg: tuple, key) -> float:
     return len(state.cover(pkg, key)) / total if total else 0.0
 
 
-def _options(state, day: int) -> dict:  # pylint: disable=too-many-locals
-    """For every plannable (deployment, package): {version key: (value, closes, text)} of the
-    versions rule 3 allows and the policy would consider."""
-    factor_cache: dict[str, list[float]] = {}
-    severities = [a["severity"] for a in state.advisories.values()]
-    mean_severity = sum(severities) / len(severities) if severities else 50.0
+class Values:
+    """The value of each move a plan for `day` could make."""
 
-    def factors(advisory_id: str) -> list[float]:
-        if advisory_id not in factor_cache:
-            factor_cache[advisory_id] = _exploit_factor(state.advisories[advisory_id], day,
-                                                        HORIZON)
-        return factor_cache[advisory_id]
+    def __init__(self, state, day: int):
+        self.state, self.day = state, day
+        self._factors: dict[str, list[float]] = {}
+        self._tables: dict[tuple, dict] = {}
+        self._units: dict[tuple, dict] = {}
+        self._open: dict[str, dict] = {}
+        severities = [a["severity"] for a in state.advisories.values()]
+        self.mean_severity = sum(severities) / len(severities) if severities else 50.0
 
-    options = {}
+    def factors(self, advisory_id: str) -> list[float]:
+        found = self._factors.get(advisory_id)
+        if found is None:
+            found = _exploit_factor(self.state.advisories[advisory_id], self.day, HORIZON)
+            self._factors[advisory_id] = found
+        return found
+
+    def opened(self, deployment_id: str) -> dict:
+        """{pkg: {advisory: exposure}} open on the deployment."""
+        found = self._open.get(deployment_id)
+        if found is None:
+            found = {}
+            for advisory_id, exposure in self.state.exposures.get(deployment_id, {}).items():
+                found.setdefault(exposure["pkg"], {})[advisory_id] = exposure
+            self._open[deployment_id] = found
+        return found
+
+    def table(self, deployment_id: str, pkg: tuple) -> dict:  # pylint: disable=too-many-locals
+        """{key: (value, closes, primary)} for every version the deployment may move `pkg`
+        to; `primary` marks the versions worth moving to for their own sake: those that
+        close an exposure, or that open none on a package with none open."""
+        cached = self._tables.get((deployment_id, pkg))
+        if cached is not None:
+            return cached
+        state = self.state
+        criticality = state.deployments[deployment_id]["criticality"]
+        running = state.key(pkg, state.deployments[deployment_id]["packages"][pkg])
+        opened = self.opened(deployment_id).get(pkg, {})
+        if opened:
+            found = self._table(pkg, running, criticality, opened)
+        else:
+            # with nothing open, every value is proportional to the criticality
+            unit = self._units.get((pkg, running))
+            if unit is None:
+                unit = self._table(pkg, running, 1, {})
+                self._units[(pkg, running)] = unit
+            found = {key: (value * criticality, closes, primary)
+                     for key, (value, closes, primary) in unit.items()}
+        self._tables[(deployment_id, pkg)] = found
+        return found
+
+    def _table(self, pkg: tuple, running, criticality: int, opened: dict) -> dict:  # pylint: disable=too-many-locals
+        state, day = self.state, self.day
+        saved = {a: _expected(criticality, state.advisories[a], e["fix_by"], day,
+                              self.factors(a)) for a, e in opened.items()}
+        rate = (len(state.adv_by_pkg.get(pkg, ())) + 0.5) / (day + 7.0)
+        prevent = PREVENTION * criticality * self.mean_severity * rate
+        here = _covered_share(state, pkg, running)
+        found = {}
+        for skipped, (key, _) in enumerate(state.newer(pkg, running), 1):
+            covered = state.cover(pkg, key)
+            closed = [a for a in opened if a not in covered]
+            fresh = [a for a in covered if a not in opened]
+            value = sum(saved[a] for a in closed)
+            value += prevent * (here - _covered_share(state, pkg, key))
+            value += FRESHNESS * criticality * skipped
+            for advisory_id in fresh:
+                advisory = state.advisories[advisory_id]
+                due = day + next(d for floor, d in BANDS if advisory["severity"] >= floor)
+                value -= _expected(criticality, advisory, due, day, self.factors(advisory_id))
+            primary = bool(closed) or not (opened or fresh)
+            found[key] = (value, bool(closed), primary)
+        return found
+
+    def of(self, deployment_id: str, moves: dict) -> float:
+        """The value of a set of moves ({pkg: key}) of the deployment."""
+        return sum(self.table(deployment_id, pkg)[key][0] for pkg, key in moves.items())
+
+
+def _slot_keys(deployment_id: str, moves: dict) -> frozenset:
+    """The slots a bundle takes: shared (pkg, key), or a plain upgrade's own."""
+    return frozenset((pkg, key) if pkg[0] in V.SHARED else ("plain", deployment_id, pkg, key)
+                     for pkg, key in moves.items())
+
+
+def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    """The default policy; see the module docstring."""
+    draft = Draft(state, slots)
+    values = Values(state, day)
+
+    # candidate bundles, pooled by the slots they take
+    pools: dict[frozenset, dict] = {}       # slot keys -> {deployment: (value, moves)}
     for deployment_id, deployment in state.deployments.items():
         if not deployment["packages"] or not state.plannable(deployment_id, day):
             continue
-        criticality = deployment["criticality"]
-        by_package: dict[tuple, dict] = {}
-        for advisory_id, exposure in state.exposures.get(deployment_id, {}).items():
-            by_package.setdefault(exposure["pkg"], {})[advisory_id] = exposure
-        for pkg, running in deployment["packages"].items():
-            newer = state.newer(pkg, state.key(pkg, running))
-            if not newer:
-                continue
-            opened = by_package.get(pkg, {})
-            saved = {a: _expected(criticality, state.advisories[a], e["fix_by"], day, factors(a))
-                     for a, e in opened.items()}
-            rate = (len(state.adv_by_pkg.get(pkg, ())) + 0.5) / (day + 7.0)
-            prevent = PREVENTION * criticality * mean_severity * rate
-            here = _covered_share(state, pkg, state.key(pkg, running))
-            found = {}
-            for skipped, (key, text) in enumerate(newer, 1):
-                covered = state.cover(pkg, key)
-                closed = [a for a in opened if a not in covered]
-                fresh = [a for a in covered if a not in opened]
-                if not closed and (opened or fresh):
-                    continue      # an upgrade that closes nothing must not open anything
-                value = sum(saved[a] for a in closed)
-                value += prevent * (here - _covered_share(state, pkg, key))
-                value += FRESHNESS * criticality * skipped
-                for advisory_id in fresh:
-                    advisory = state.advisories[advisory_id]
-                    due = day + next(d for floor, d in BANDS if advisory["severity"] >= floor)
-                    value -= _expected(criticality, advisory, due, day, factors(advisory_id))
-                found[key] = (value, bool(closed), text)
-            if found:
-                options[(deployment_id, pkg)] = found
-    return options
+        for pkg in deployment["packages"]:
+            table = values.table(deployment_id, pkg)
+            # every closing version of a shared package may pool with other deployments;
+            # otherwise the most valuable version that a bundle completes is enough
+            ranked = sorted(((value, key) for key, (value, closes, primary) in table.items()
+                             if primary and value > 0 and
+                             (closes or pkg not in values.opened(deployment_id))),
+                            reverse=True)
+            pooled = pkg[0] in V.SHARED and pkg in values.opened(deployment_id)
+            for _, key in ranked:
+                single = {pkg: key}
+                if draft.broken(deployment_id, single) is None:
+                    moves = single
+                else:
+                    moves = draft.search(deployment_id, [(pkg, key)], budget=BUNDLE_NODES)
+                    if moves is None:
+                        continue
+                worth = values.of(deployment_id, moves)
+                if worth <= 0:
+                    continue
+                members = pools.setdefault(_slot_keys(deployment_id, moves), {})
+                if deployment_id not in members or members[deployment_id][0] < worth:
+                    members[deployment_id] = (worth, moves)
+                if not pooled:
+                    break
 
+    pool_list = list(pools.items())
+    by_slot: dict = {}
+    for index, (keys, _) in enumerate(pool_list):
+        for slot in keys:
+            if slot[0] != "plain":
+                by_slot.setdefault(slot, []).append(index)
 
-def optimized(state, day: int, slots: int) -> list[dict]:  # pylint: disable=too-many-locals,too-many-branches
-    """The default policy; see the module docstring."""
-    options = _options(state, day)
-    # units: one per plain (deployment, package), one per shared (package, version)
-    units = []           # (pkg, key or None, members {deployment: (value, text)})
-    shared: dict[tuple, dict] = {}
-    for (deployment_id, pkg), found in sorted(options.items()):
-        if pkg[0] in V.SHARED:
-            for key, (value, _, text) in found.items():
-                if value > 0:
-                    shared.setdefault((pkg, key), {})[deployment_id] = (value, text)
-        else:
-            key, (value, _, text) = max(found.items(), key=lambda kv: (kv[1][0], kv[0]))
-            if value > 0:
-                units.append((pkg, key, {deployment_id: (value, text)}))
-    for (pkg, key), members in sorted(shared.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        units.append((pkg, key, members))
+    def free(deployment_id: str, moves: dict) -> bool:
+        taken = draft.moves.get(deployment_id)
+        return not taken or not any(pkg in taken for pkg in moves)
 
-    done: set[tuple] = set()
-    chosen: list[dict] = []
-    count = Slots(slots)
+    def rank(index: int) -> tuple[float, int, float]:
+        keys, members = pool_list[index]
+        worth = sum(v for d, (v, moves) in members.items() if free(d, moves))
+        cost = sum(1 for slot in keys if slot[0] == "plain" or slot not in draft.groups)
+        ratio = worth / cost if cost else math.inf
+        return ratio, cost, worth
 
-    def worth(index: int) -> float:
-        pkg, _, members = units[index]
-        return sum(v for d, (v, _) in members.items() if (d, pkg) not in done)
-
-    heap = [(-worth(i), i) for i in range(len(units))]
+    heap = []
+    for index in range(len(pool_list)):
+        ratio, _, worth = rank(index)
+        if worth > 0:
+            heap.append((-ratio, -worth, index))
     heapq.heapify(heap)
-    while heap and count.used < slots:
-        negative, index = heapq.heappop(heap)
-        current = worth(index)
-        if current <= 0:
+    while heap:
+        old_ratio, old_worth, index = heapq.heappop(heap)
+        ratio, cost, worth = rank(index)
+        if worth <= 0 or cost > slots - draft.used:
             continue
-        if current < -negative - 1e-9:
-            heapq.heappush(heap, (-current, index))
+        if (ratio, worth) < (-old_ratio, -old_worth):
+            heapq.heappush(heap, (-ratio, -worth, index))
             continue
-        pkg, key, members = units[index]
-        count.take(pkg, key)
-        for deployment_id, (_, text) in sorted(members.items()):
-            if (deployment_id, pkg) not in done:
-                done.add((deployment_id, pkg))
-                chosen.append(_upgrade(deployment_id, pkg, text))
+        keys, members = pool_list[index]
+        joined = []
+        for deployment_id, (_, moves) in sorted(members.items()):
+            if free(deployment_id, moves) and draft.broken(deployment_id, moves) is None \
+                    and draft.fits(moves):
+                draft.add(deployment_id, moves)
+                joined.append(deployment_id)
+        if joined:
+            for slot in keys:
+                for other in by_slot.get(slot, ()):
+                    if other != index:
+                        ratio, _, worth = rank(other)
+                        if worth > 0:
+                            heapq.heappush(heap, (-ratio, -worth, other))
 
-    # rule 4: while slots are left, add the remaining upgrades that close an exposure, those
-    # that join a chosen shared slot first, then the most valuable
-    pending = {pair: found for pair, found in options.items()
-               if pair not in done and any(closes for _, closes, _ in found.values())}
-    while pending and count.used < slots:
+    _sweep(state, day, draft, values)
+
+    # bundles whose slots the plan already takes ride along for free
+    for keys, members in pool_list:
+        if all(slot[0] != "plain" and slot in draft.groups for slot in keys):
+            for deployment_id, (_, moves) in sorted(members.items()):
+                if free(deployment_id, moves) and draft.broken(deployment_id, moves) is None:
+                    draft.add(deployment_id, moves)
+    return draft.chosen
+
+
+def _sweep(state, day: int, draft: Draft, values: Values) -> None:
+    """Rule 4, exactly: while slots are left, add the set of upgrades of one deployment that
+    closes an open exposure taking the fewest further slots, then the most valuable; stop
+    when no such set exists."""
+    hopeless: set = set()           # rule 4 only grows harder as the plan grows
+    closing = Closers(state)
+    while draft.used < draft.slots:
         best = None
-        for (deployment_id, pkg), found in sorted(pending.items()):
-            for key, (value, closes, text) in found.items():
-                if closes:
-                    rank = (count.cost(pkg, key), -value)
-                    if best is None or rank < best[0]:
-                        best = (rank, deployment_id, pkg, key, text)
-        _, deployment_id, pkg, key, text = best
-        count.take(pkg, key)
-        done.add((deployment_id, pkg))
-        del pending[(deployment_id, pkg)]
-        chosen.append(_upgrade(deployment_id, pkg, text))
-    return chosen
+        for deployment_id, held in state.exposures.items():
+            if not held or not state.plannable(deployment_id, day):
+                continue
+            for advisory_id, exposure in held.items():
+                pkg = exposure["pkg"]
+                if (deployment_id, advisory_id) in hopeless or \
+                        pkg in draft.moves.get(deployment_id, ()):
+                    continue
+                table = values.table(deployment_id, pkg)
+                closers = sorted(closing(pkg, exposure["version"], advisory_id),
+                                 key=lambda row: -table[row[0]][0])
+                found = draft.search(deployment_id, [(pkg, key) for key, _ in closers])
+                if found is None:
+                    hopeless.add((deployment_id, advisory_id))
+                    continue
+                rank = (draft.cost(found), -values.of(deployment_id, found),
+                        deployment_id, advisory_id)
+                if best is None or rank < best[0]:
+                    best = (rank, deployment_id, found)
+        if best is None:
+            return
+        draft.add(best[1], best[2])

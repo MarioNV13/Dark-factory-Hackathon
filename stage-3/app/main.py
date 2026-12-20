@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import gc
 import logging
 import os
 import traceback
@@ -14,6 +15,15 @@ from .engine import Service, error_text
 from .storage import Storage
 
 log = logging.getLogger("exposure")
+
+
+def settle(full: bool = False) -> None:
+    """Collect what a request left behind, then exempt every surviving object from later
+    collections. The state holds millions of long-lived objects and no reference cycles;
+    without this, a full collection now and then would scan all of it in the middle of a
+    request and stall it for most of a second."""
+    gc.collect() if full else gc.collect(1)  # pylint: disable=expression-not-assigned
+    gc.freeze()
 
 
 def build_service() -> Service:
@@ -67,6 +77,7 @@ class App:
         await send({"type": "http.response.start", "status": status,
                     "headers": response_headers})
         await send({"type": "http.response.body", "body": payload})
+        settle()
 
     async def lifespan(self, receive, send):
         """Restore the state before the first request is served."""
@@ -75,6 +86,7 @@ class App:
             if message["type"] == "lifespan.startup":
                 try:
                     self.service = build_service()
+                    settle(full=True)
                 except Exception as error:  # pylint: disable=broad-exception-caught
                     await send({"type": "lifespan.startup.failed", "message": str(error)})
                     return
