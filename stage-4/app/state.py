@@ -454,8 +454,19 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         advisory = self.advisories[advisory_id]
         pkg = (advisory["ecosystem"], advisory["package"])
         self._cover.pop(pkg, None)
+        ranges = self.covering(advisory_id, day, seq)
+        inside: dict = {}               # version text -> covered now
         for deployment_id in sorted(self.runners.get(pkg, ())):
-            self.moment(self.live[deployment_id], day, seq, advisory_id=advisory_id)
+            live = self.live[deployment_id]
+            if advisory_id not in live["held"]:
+                text = live["running"].get(pkg)
+                hit = inside.get(text)
+                if hit is None:
+                    hit = inside[text] = text is not None and ranges is not None and \
+                        V.inside(self.key(pkg, text), ranges)
+                if not hit:
+                    continue            # not exposed before or after: nothing changes
+            self.moment(live, day, seq, advisory_id=advisory_id)
             self.sync(deployment_id, (advisory_id,))
         self.gen += 1
 
