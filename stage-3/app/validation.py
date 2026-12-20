@@ -238,18 +238,59 @@ def ranges(eco: str, value) -> list[dict]:
     """An advisory's ranges in `eco`: 1 to 10 `{"introduced", "fixed"}` objects."""
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must be a list of 1 to 10 ranges")
-    result = []
+    return [one_range(eco, item) for item in value]
+
+
+def one_range(eco: str, item, where: str = "a range") -> dict:
+    """One `{"introduced", "fixed"}` range of `eco` (spec §3): each bound a version or null,
+    and introduced older than fixed when both are given."""
+    fields(item, ("introduced", "fixed"), where=where)
+    bounds = {}
+    for name in ("introduced", "fixed"):
+        bound = item[name]
+        bounds[name] = None if bound is None else version(eco, bound, f"{where}'s {name}")
+    if bounds["introduced"] is not None and bounds["fixed"] is not None and \
+            vkey(eco, bounds["introduced"]) >= vkey(eco, bounds["fixed"]):
+        raise Invalid(f"{where}'s introduced version must be older than its fixed version")
+    return bounds
+
+
+def requires(eco: str, own: str, value) -> list[dict]:
+    """A release's `requires` (stage 3): 0 to 10 `{"package", "range"}` objects, each naming
+    another package of `eco` at most once, with a range in `eco`'s order."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise Invalid("requires must be a list of at most 10 requirements")
+    result, seen = [], set()
     for item in value:
-        fields(item, ("introduced", "fixed"), where="a range")
-        bounds = {}
-        for name in ("introduced", "fixed"):
-            bound = item[name]
-            bounds[name] = None if bound is None else version(eco, bound, f"a range's {name}")
-        if bounds["introduced"] is not None and bounds["fixed"] is not None and \
-                vkey(eco, bounds["introduced"]) >= vkey(eco, bounds["fixed"]):
-            raise Invalid("a range's introduced version must be older than its fixed version")
-        result.append(bounds)
+        fields(item, ("package", "range"), where="a requirement")
+        name = package(item["package"], "a requirement's package")
+        if name == own:
+            raise Invalid("a release cannot require its own package")
+        if name in seen:
+            raise Invalid(f"package {name} is required twice")
+        seen.add(name)
+        result.append({"package": name,
+                       "range": one_range(eco, item["range"], "a requirement's range")})
     return result
+
+
+def parse_requires(eco: str, rows: list[dict]) -> tuple:
+    """Requirements as ((ecosystem, package), (introduced key, fixed key)) pairs."""
+    return tuple(((eco, r["package"]), parse_ranges(eco, [r["range"]])[0]) for r in rows)
+
+
+_DAY_TEXT = re.compile(r"0|[1-9][0-9]{0,15}")
+
+
+def as_of(params: dict, low: int, high: int):
+    """The `as_of` query parameter (stage 3): None when absent, else a day from `low` to
+    `high` written as a plain decimal integer."""
+    if "as_of" not in params:
+        return None
+    text = params["as_of"]
+    if not (text.isascii() and _DAY_TEXT.fullmatch(text)) or not low <= int(text) <= high:
+        raise Invalid(f"as_of must be a day from {low} to {high}")
+    return int(text)
 
 
 def inside(at, parsed_ranges) -> bool:
