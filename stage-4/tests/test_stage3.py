@@ -326,7 +326,7 @@ def test_past_survives_restart_and_export(api, tmp_path):
                    api.get("/deployments/d3", OPS, f"as_of={day}")) for day in range(6)}
     assert before == after
     doc = api.call("GET", "/_test/export")[1]
-    assert doc["version"] == 3
+    assert doc["version"] == 4
     other = Client(tmp_path / "other")
     assert other.call("POST", "/_test/import", doc)[0] == 204
     assert other.call("GET", "/_test/export")[1] == doc
@@ -334,7 +334,7 @@ def test_past_survives_restart_and_export(api, tmp_path):
     other.restart()
     assert other.get("/summary", OPS, "as_of=3") == before[3][1]
     tampered = json.loads(json.dumps(doc))
-    tampered["state"]["history"]["meta"][0][1] = 9
+    tampered["state"]["meta"][0][1] = 9
     assert other.call("POST", "/_test/import", tampered)[0] == 422
 
 
@@ -428,6 +428,7 @@ def test_frozen_stage_two_fixture_imports(tmp_path):
     assert new.get("/summary", ops, f"as_of={highest - 1}")[0] == 422
     assert new.get("/summary", ops, f"as_of={highest}")[1] == facts["summary_at_export"]
     listed = new.get("/exposures", ops)[1]["exposures"]
-    assert [{k: v for k, v in e.items() if k != "via"} for e in listed] == \
+    assert [{k: v for k, v in e.items() if k not in ("via", "accepted_until")} for e in listed] == \
         facts["exposures_at_export"]["exposures"]
     assert all(e["via"] == [e["package"]] or e["via"] for e in listed)
+    assert all(e["accepted_until"] is None for e in listed)
